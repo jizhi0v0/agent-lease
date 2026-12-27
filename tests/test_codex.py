@@ -77,13 +77,13 @@ class CodexSession:
 
 class CodexLeaseTest(unittest.TestCase):
     def setUp(self):
-        self.directory = tempfile.mkdtemp(prefix="claude-lease-codex-test-")
+        self.directory = tempfile.mkdtemp(prefix="agent-lease-codex-test-")
         self.addCleanup(shutil.rmtree, self.directory, True)
         self.home = str(Path(self.directory, "lease"))
         Path(self.home).mkdir()
         Path(self.home, "resources.json").write_text(json.dumps(CONFIG))
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX"))}
-        self.env.update(CLAUDE_LEASE_HOME=self.home, CLAUDE_LEASE_TICK_SECONDS="0.05")
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX", "AGENT_LEASE_"))}
+        self.env.update(AGENT_LEASE_HOME=self.home, AGENT_LEASE_TICK_SECONDS="0.05")
         self.notify_log = Path(self.directory, "codex-notices.jsonl")
         notify_bin = Path(self.directory, "notify-bin")
         notify_bin.mkdir()
@@ -154,7 +154,7 @@ class CodexLeaseTest(unittest.TestCase):
     def test_codex_subagent_cli_and_hook_share_parent_lease(self):
         child = CodexSession(self, "codex-child")
         child.hook("pretooluse", {"session_id": "codex-parent", "tool_name": "Bash",
-                                  "tool_input": {"command": "claude-lease acquire app --purpose test"}})
+                                  "tool_input": {"command": "agent-lease acquire app --purpose test"}})
         self.assertEqual(self.acquire(child).returncode, 0)
         self.assertEqual(self.holder()["session_id"], "codex-parent")
         self.assertIsNone(child.hook("pretooluse", {"session_id": "codex-parent", "tool_name": "Bash",

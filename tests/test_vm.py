@@ -14,7 +14,7 @@ class VMTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.env = dict(HOME=tmp.name, CLAUDE_LEASE_HOME=tmp.name, CLAUDE_LEASE_TICK_SECONDS='0.05')
+        self.env = dict(HOME=tmp.name, AGENT_LEASE_HOME=tmp.name, AGENT_LEASE_TICK_SECONDS='0.05')
         self.configure(2)
         self.a, self.b, self.c = [Session(self, x) for x in 'abc']
         self.addCleanup(self.release)
@@ -139,7 +139,7 @@ class VMTest(unittest.TestCase):
     def test_group_grace_starts_only_when_runnable(self):
         self.acquire(self.a, 'screen')
         self.acquire(self.b, 'app', 'screen', code=3)
-        self.env['CLAUDE_LEASE_GRACE_SECONDS'] = '0.2'
+        self.env['AGENT_LEASE_GRACE_SECONDS'] = '0.2'
         import time
         time.sleep(.35)
         self.acquire(self.c, 'app', code=3)
@@ -223,7 +223,7 @@ class VMTest(unittest.TestCase):
 
     def test_expiry_grace_without_scheduler_traffic(self):
         import time
-        self.env['CLAUDE_LEASE_GRACE_SECONDS'] = '0.25'
+        self.env['AGENT_LEASE_GRACE_SECONDS'] = '0.25'
         self.acquire(self.a, A, '--minutes', '0.01')
         self.acquire(self.b, A, code=3)
         self.assertTrue(wait_until(lambda: (self.root / 'state' / A / 'free_since').exists()))
@@ -233,7 +233,7 @@ class VMTest(unittest.TestCase):
     def test_newly_available_capacity_gets_full_grace(self):
         import time
         self.configure(3)
-        self.env['CLAUDE_LEASE_GRACE_SECONDS'] = '0.5'
+        self.env['AGENT_LEASE_GRACE_SECONDS'] = '0.5'
         c, d, e = (A[:-1] + suffix for suffix in 'cde')
         self.acquire(self.a, A)
         self.acquire(self.b, B, c, d, code=3)
@@ -245,7 +245,7 @@ class VMTest(unittest.TestCase):
 
     def test_missing_leg_promotes_next_waiter_with_grace(self):
         import time
-        self.env['CLAUDE_LEASE_GRACE_SECONDS'] = '0.5'
+        self.env['AGENT_LEASE_GRACE_SECONDS'] = '0.5'
         self.acquire(self.a, 'app')
         self.acquire(self.b, 'app', 'screen', code=3)
         self.acquire(self.c, 'screen', code=3)
@@ -258,8 +258,8 @@ class VMTest(unittest.TestCase):
     def test_promotion_during_expiry_publication(self):
         import time
         self.configure(1)
-        self.env['CLAUDE_LEASE_GRACE_SECONDS'] = '0.5'
-        self.env['CLAUDE_LEASE_TICK_SECONDS'] = '5'
+        self.env['AGENT_LEASE_GRACE_SECONDS'] = '0.5'
+        self.env['AGENT_LEASE_TICK_SECONDS'] = '5'
         self.acquire(self.a, A)
         self.acquire(self.b, B, code=3)
         time.sleep(.65)
@@ -275,7 +275,7 @@ class VMTest(unittest.TestCase):
 
     def test_legacy_expiry_preserves_elapsed_grace_for_head_only(self):
         import time
-        self.env['CLAUDE_LEASE_GRACE_SECONDS'] = '0.5'
+        self.env['AGENT_LEASE_GRACE_SECONDS'] = '0.5'
         # A pre-upgrade holder has no ticket. Its last action on expiry is
         # publishing free_since, without invoking the new scheduler.
         state = self.root / 'state/screen'
@@ -297,7 +297,7 @@ class VMTest(unittest.TestCase):
 
     def test_legacy_expiry_when_group_still_blocked(self):
         import time
-        self.env['CLAUDE_LEASE_GRACE_SECONDS'] = '0.5'
+        self.env['AGENT_LEASE_GRACE_SECONDS'] = '0.5'
         self.acquire(self.a, 'app')
         self.status()
         state = self.root / 'state/screen'
@@ -317,7 +317,7 @@ class VMTest(unittest.TestCase):
     def legacy_competitors(self, capacity, first_released):
         import time
         self.configure(capacity)
-        self.env['CLAUDE_LEASE_GRACE_SECONDS'] = '0.6'
+        self.env['AGENT_LEASE_GRACE_SECONDS'] = '0.6'
         self.status()
         app, screen = (self.root / 'state' / n for n in ('app', 'screen'))
         for state in (app, screen):
@@ -350,7 +350,7 @@ class VMTest(unittest.TestCase):
     def mixed_capacity_queue(self, capacity, paired=False):
         import time
         self.configure(capacity)
-        self.env['CLAUDE_LEASE_GRACE_SECONDS'] = '0.8'
+        self.env['AGENT_LEASE_GRACE_SECONDS'] = '0.8'
         owner = Session(self, 'host')
         third = A[:-1] + 'c'
         self.acquire(owner, A)
@@ -394,7 +394,7 @@ class VMTest(unittest.TestCase):
     def test_legacy_competitor_promoted_behind_another_waiter(self):
         import time
         self.configure(1)
-        self.env['CLAUDE_LEASE_GRACE_SECONDS'] = '0.8'
+        self.env['AGENT_LEASE_GRACE_SECONDS'] = '0.8'
         self.status()
         states = [self.root / 'state' / n for n in ('app', 'screen')]
         for state in states:
@@ -419,7 +419,7 @@ class VMTest(unittest.TestCase):
     def test_legacy_release_interrupts_running_grace_without_client_traffic(self):
         import time
         self.configure(1)
-        self.env['CLAUDE_LEASE_GRACE_SECONDS'] = '1'
+        self.env['AGENT_LEASE_GRACE_SECONDS'] = '1'
         self.status()
         states = [self.root / 'state' / n for n in ('app', 'screen')]
         for state in states:

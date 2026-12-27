@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install claude-lease for this user on this host.
+"""Install AgentLease for this user on this host.
 
   ./install.py                     install the CLI (a copy, so editing this checkout
                                    changes nothing until the next install), create an
@@ -22,43 +22,80 @@ import os
 import shutil
 import sys
 import time
+import tempfile
 
 REPO = os.path.dirname(os.path.abspath(__file__))
-BIN = os.path.join(REPO, "bin", "claude-lease")
-LINK = os.path.expanduser("~/.local/bin/claude-lease")
-HOME = os.path.expanduser(os.environ.get("CLAUDE_LEASE_HOME", "~/.claude/lease"))
-CONFIG = os.path.join(HOME, "resources.json")
-INSTALLED = os.path.join(HOME, "bin", "claude-lease")
-MARK = "claude-lease hook "
+BIN = os.path.join(REPO, "bin", "agent-lease")
+LINK = os.path.expanduser("~/.local/bin/agent-lease")
+OLD_LINK = os.path.expanduser("~/.local/bin/claude-lease")
+OLD_HOME = os.path.expanduser("~/.claude/lease")
+OVERRIDE = os.environ.get("AGENT_LEASE_HOME") or os.environ.get("CLAUDE_LEASE_HOME")
+HOME = os.path.realpath(os.path.expanduser(OVERRIDE)) if OVERRIDE else os.path.expanduser("~/.agent-lease")
+UPGRADE = not OVERRIDE and os.path.isdir(OLD_HOME) and not os.path.lexists(HOME)
+CONFIG = os.path.join(OLD_HOME if UPGRADE else HOME, "resources.json")
+INSTALLED = os.path.join(HOME, "bin", "agent-lease")
+OLD_INSTALLED = os.path.join(HOME, "bin", "claude-lease")
+
+
+def lease_executable(path):
+    # A missing installed binary can leave both managed aliases dangling.
+    if os.path.islink(path) and not os.path.exists(path):
+        return os.path.realpath(path) == os.path.realpath(INSTALLED) and not os.path.lexists(INSTALLED)
+
+    # Both released names used this module header. Recognize old checkout
+    # links without executing the target or assuming a checkout directory.
+    if not os.path.isfile(path):
+        return False
+    with open(path, "rb") as f:
+        f.readline(128)
+        return f.readline(128).startswith((
+            b'"""claude-lease: advisory, queued leases on shared machine resources',
+            b'"""AgentLease: advisory, queued leases on shared machine resources',
+        ))
+
+
+def link_cli(path, target):
+    if os.path.exists(path) and os.path.samefile(path, target):
+        return
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(path)) as tmp:
+        link = os.path.join(tmp, "link")
+        os.symlink(target, link)
+        os.replace(link, path)
+    print("Linked %s -> %s" % (path, target))
 
 
 def install_cli():
-    """Copy the CLI out of the checkout so that editing the checkout never
-    changes what running sessions' hooks execute until the next install."""
-    source = open(BIN).read()
-    compile(source, BIN, "exec")  # refuse to install a file that does not parse
+    source = Path(BIN).read_text()
+    compile(source, BIN, "exec")
+    if not OVERRIDE and os.path.isdir(OLD_HOME) and not UPGRADE:
+        if not os.path.isdir(HOME) or not os.path.samefile(HOME, OLD_HOME):
+            sys.exit("Two separate lease directories exist. Select AGENT_LEASE_HOME explicitly.")
+    # Validate the public links and both destination files before writing.
+    for link, name in ((LINK, "agent-lease"), (OLD_LINK, "claude-lease")):
+        destination = os.path.join(OLD_HOME if UPGRADE else HOME, "bin", name)
+        if os.path.lexists(destination) and not lease_executable(destination):
+            sys.exit("Refusing to replace unrelated file: %s" % destination)
+        public_dir = os.path.realpath(os.path.dirname(link))
+        if public_dir != os.path.realpath(os.path.dirname(destination)) and os.path.lexists(link):
+            if not os.path.islink(link) or not lease_executable(link):
+                sys.exit("%s is not an AgentLease link. Move it away first." % link)
+    if os.path.exists(CONFIG):
+        json.loads(Path(CONFIG).read_text())
+    if UPGRADE:
+        # Never move a directory in use by detached holders.
+        os.symlink(OLD_HOME, HOME)
+    os.makedirs(HOME, mode=0o700, exist_ok=True)
     os.makedirs(os.path.dirname(INSTALLED), exist_ok=True)
-    tmp = INSTALLED + ".tmp"
-    with open(tmp, "w") as f:
-        f.write(source)
-    os.chmod(tmp, 0o755)
-    os.replace(tmp, INSTALLED)
-    print("Installed %s" % INSTALLED)
     os.makedirs(os.path.dirname(LINK), exist_ok=True)
-    if os.path.islink(LINK) or os.path.exists(LINK):
-        target = os.path.realpath(LINK)
-        if target == os.path.realpath(INSTALLED):
-            return
-        if target != os.path.realpath(BIN):
-            sys.exit("%s exists and is not claude-lease's; move it away first." % LINK)
-        # An older install linked straight to the checkout; swap atomically so a
-        # hook starting right now still finds a file.
-    tmp_link = LINK + ".tmp"
-    if os.path.lexists(tmp_link):
-        os.remove(tmp_link)
-    os.symlink(INSTALLED, tmp_link)
-    os.replace(tmp_link, LINK)
-    print("Linked %s -> %s" % (LINK, INSTALLED))
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(INSTALLED)) as tmp:
+        exe = Path(tmp, "agent-lease")
+        exe.write_text(source)
+        exe.chmod(0o755)
+        os.replace(exe, INSTALLED)
+    print("Installed %s" % INSTALLED)
+    link_cli(OLD_INSTALLED, INSTALLED)
+    link_cli(LINK, INSTALLED)
+    link_cli(OLD_LINK, INSTALLED)
 
 
 def ensure_config():
@@ -84,11 +121,13 @@ def matcher():
 
 
 def without_ours(hooks):
+    managed = {f"{link} hook {event}" for link in (LINK, OLD_LINK)
+               for event in ("pretooluse", "sessionstart", "sessionend")}
     out = {}
     for event, groups in hooks.items():
         kept = []
         for g in groups:
-            hs = [h for h in g.get("hooks", []) if MARK not in h.get("command", "")]
+            hs = [h for h in g.get("hooks", []) if h.get("command") not in managed]
             if hs:
                 kept.append(dict(g, hooks=hs))
         if kept:
@@ -128,18 +167,18 @@ def write_settings(path, remove, dry_run, codex=False):
         print(json.dumps({"hooks": hooks}, indent=2, ensure_ascii=False))
         return
     if os.path.exists(path):
-        backup = "%s.bak-claude-lease-%s-%09d" % (path, time.strftime("%Y%m%d-%H%M%S"), time.time_ns() % 10**9)
+        backup = "%s.bak-agent-lease-%s-%09d" % (path, time.strftime("%Y%m%d-%H%M%S"), time.time_ns() % 10**9)
         if os.path.exists(backup):
             sys.exit("backup %s already exists; not overwriting it" % backup)
         shutil.copy2(path, backup)
         print("Backed up %s -> %s" % (path, backup))
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".claude-lease.tmp"
+    tmp = path + ".agent-lease.tmp"
     with open(tmp, "w") as f:
         f.write(text)
     json.loads(Path(tmp).read_text())
     os.replace(tmp, path)
-    print("%s claude-lease hooks in %s" % ("Removed" if remove else "Registered", path))
+    print("%s agent-lease hooks in %s" % ("Removed" if remove else "Registered", path))
 
 
 def main(argv):

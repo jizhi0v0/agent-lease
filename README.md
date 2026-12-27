@@ -1,4 +1,4 @@
-# claude-lease
+# AgentLease
 
 Advisory, queued leases on shared machine resources for concurrent Claude Code
 and Codex sessions on one host. Typical resources: an app that every worktree installs to
@@ -19,7 +19,7 @@ silently replaces the build another session is verifying. With it:
 - **Queueing, not grabbing.** First come, first served, with a time limit.
   `--urgent` (only for when the user says so) moves a session to the front of
   the queue; it never takes the lease away from its holder.
-- **Automatic lease handoff.** The waiting session runs `claude-lease wait` as
+- **Automatic lease handoff.** The waiting session runs `agent-lease wait` as
   a background command; it acquires the lease and exits when its turn comes.
   Default waits are silent in Codex. Collect the command result before using
   the lease. For an idle session, opt in with `wait --resume`. Only a waiter
@@ -56,12 +56,12 @@ allow any number of concurrent guest leases.
 ```
 
 ```bash
-claude-lease acquire screen duo-app --purpose 'host acceptance'
-claude-lease release screen duo-app
-claude-lease acquire --pool test --purpose 'guest acceptance'
+agent-lease acquire screen duo-app --purpose 'host acceptance'
+agent-lease release screen duo-app
+agent-lease acquire --pool test --purpose 'guest acceptance'
 # Use the UUID printed by ACQUIRED. Release the selected VM when done.
-claude-lease release vm:aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa
-claude-lease stats
+agent-lease release vm:aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa
+agent-lease stats
 ```
 
 Use a specific `vm:<UUID>` for a required original guest. The pool selects
@@ -94,13 +94,26 @@ Local `events.jsonl` records timestamps, event types, resource classes,
 random request IDs and acquisition wait times. `stats` aggregates it since
 installation. VM IDs, purposes, session IDs and paths stay out of this log.
 
+## Upgrading from claude-lease
+
+Run `./install.py --hooks --codex-hooks` from the new checkout. The installer
+keeps the `claude-lease` command as an alias. Existing installations expose
+the original directory through `~/.agent-lease` so running holders, waiters
+and both CLI names use the same files throughout the upgrade. Leave the
+original directory in place. New installations use `~/.agent-lease` directly.
+
+Use `AGENT_LEASE_HOME`, `AGENT_LEASE_GRACE_SECONDS` and `AGENT_LEASE_TICK_SECONDS`
+for overrides. The corresponding `CLAUDE_LEASE_*` names still work. A new
+name takes precedence. Use the same home in both clients and the installer.
+Trust the renamed Codex hook commands again after upgrading.
+
 ## Install
 
 ```bash
-git clone https://github.com/jizhi0v0/claude-lease.git ~/Developer/github/claude-lease
-cd ~/Developer/github/claude-lease
-./install.py                     # copies the CLI to ~/.claude/lease/bin, links ~/.local/bin/claude-lease, creates resources.json
-$EDITOR ~/.claude/lease/resources.json   # see examples/resources.json
+git clone https://github.com/jizhi0v0/agent-lease.git ~/Developer/github/agent-lease
+cd ~/Developer/github/agent-lease
+./install.py                     # copies the CLI to ~/.agent-lease/bin, links ~/.local/bin/agent-lease, creates resources.json
+$EDITOR ~/.agent-lease/resources.json   # see examples/resources.json
 ./install.py --hooks --dry-run   # preview the hooks section
 ./install.py --hooks             # register the hooks in ~/.claude/settings.json (backs it up first)
 ./install.py --codex-hooks       # register Codex's hooks in ~/.codex/hooks.json (respects CODEX_HOME)
@@ -123,8 +136,8 @@ from code mode) reaches `PreToolUse` as `Bash` with `tool_input.command`, so the
 existing Bash resource rules also cover Codex. See the
 [Codex hook reference](https://learn.chatgpt.com/docs/hooks).
 
-Both clients use the same `~/.claude/lease` directory (or the same
-`CLAUDE_LEASE_HOME` override). Do not give Codex a separate state directory:
+Both clients use the same `~/.agent-lease` directory (or the same
+`AGENT_LEASE_HOME` override). Do not give Codex a separate state directory:
 it would no longer contend with Claude for the same resources.
 
 Needs Python 3.9+ and Claude Code 2.1.214+ (`CLAUDE_PID`) or a Codex version
@@ -135,7 +148,7 @@ Cloud sessions on another host do not share this host's resources or leases.
 
 ## Configure
 
-`~/.claude/lease/resources.json`:
+`~/.agent-lease/resources.json`:
 
 ```json
 {
@@ -191,7 +204,7 @@ Cloud sessions on another host do not share this host's resources or leases.
 
 A `resources.json` that does not parse is an error: commands exit 1 and say so,
 and the hook lets every call through and logs it to
-`~/.claude/lease/hook-errors.log`. A missing file means no resources. Only
+`~/.agent-lease/hook-errors.log`. A missing file means no resources. Only
 parsing is checked up front; see "Known limits" for what happens with a bad
 regex.
 
@@ -201,13 +214,13 @@ is the deploy *and* the verification after it, not the compile before it.
 ## Use (what the agent does)
 
 ```bash
-claude-lease acquire duo-app --purpose 'verify #1312 tooltip'
+agent-lease acquire duo-app --purpose 'verify #1312 tooltip'
 # exit 0: ACQUIRED   exit 3: QUEUED -> then, as a background task:
-claude-lease wait duo-app --purpose 'verify #1312 tooltip'
-claude-lease renew duo-app --minutes 30
-claude-lease release duo-app
-claude-lease status [resource...] [--json]
-claude-lease <command> --help     # the same usage text as claude-lease --help
+agent-lease wait duo-app --purpose 'verify #1312 tooltip'
+agent-lease renew duo-app --minutes 30
+agent-lease release duo-app
+agent-lease status [resource...] [--json]
+agent-lease <command> --help     # the same usage text as agent-lease --help
 ```
 
 - `release` gives the lease back, or, for a session that is only queued,
@@ -240,7 +253,7 @@ be fabricated for Codex.
 The block message and the session-start context explain the protocol.
 
 A queued session that has neither a running `wait` nor called `acquire` for
-120 s (`CLAUDE_LEASE_GRACE_SECONDS`) while the full request is runnable loses its turn:
+120 s (`AGENT_LEASE_GRACE_SECONDS`) while the full request is runnable loses its turn:
 it is removed from the queue, and has to `acquire` again, which puts it at the
 end.
 Waiters whose owning agent process is gone are dropped. `status` and the hooks
@@ -271,13 +284,13 @@ that process remains alive. Old Claude lease and queue records remain valid.
   cover `bash scripts/install.sh`. Those, and a human in a terminal, are not
   stopped.
 - What `ssh host '…'` runs on the other host is never matched: that host has
-  its own leases (install claude-lease there), and a lease cannot be held
+  its own leases (install agent-lease there), and a lease cannot be held
   across hosts.
 - The hook fails open: any error (unparseable input, a broken
   `resources.json`, a bad regex) leaves the call alone and is logged to
-  `~/.claude/lease/hook-errors.log`. Empty input is treated as no tool call,
+  `~/.agent-lease/hook-errors.log`. Empty input is treated as no tool call,
   not as an error. A broken lease system must not break sessions.
-- One host. State lives in `~/.claude/lease/state/`.
+- One host. State lives in `~/.agent-lease/state/`.
 
 ## Known limits
 
@@ -307,7 +320,7 @@ Found by testing and left as they are for now.
 ## Test
 
 ```bash
-python3 -m unittest -v tests/test_lease.py tests/test_codex.py tests/test_vm.py
+python3 -m unittest discover -s tests -v
 ```
 
 ## License

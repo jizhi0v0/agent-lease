@@ -10,7 +10,7 @@ import tempfile
 import time
 import unittest
 
-BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", "claude-lease")
+BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", "agent-lease")
 
 CONFIG = {
     "resources": {
@@ -21,7 +21,7 @@ CONFIG = {
         },
         "screen": {"match": [{"tool": r"^mcp__computer-use__computer_batch$"}]},
         "absent": {
-            "present_if_exists": "/nonexistent/claude-lease-test",
+            "present_if_exists": "/nonexistent/agent-lease-test",
             "match": [{"tool": "^Bash$", "input": "absent-thing"}],
         },
     }
@@ -79,13 +79,13 @@ class Session:
 
 class LeaseTest(unittest.TestCase):
     def setUp(self):
-        self.home = tempfile.mkdtemp(prefix="claude-lease-test-")
+        self.home = tempfile.mkdtemp(prefix="agent-lease-test-")
         self.addCleanup(shutil.rmtree, self.home, True)
         with open(os.path.join(self.home, "resources.json"), "w") as f:
             json.dump(CONFIG, f)
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX"))}
-        self.env.update(CLAUDE_LEASE_HOME=self.home, CLAUDE_LEASE_TICK_SECONDS="0.1",
-                        CLAUDE_LEASE_GRACE_SECONDS="60", HOME=self.home)
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX", "AGENT_LEASE_"))}
+        self.env.update(AGENT_LEASE_HOME=self.home, AGENT_LEASE_TICK_SECONDS="0.1",
+                        AGENT_LEASE_GRACE_SECONDS="60", HOME=self.home)
         self.addCleanup(self.kill_holders)
 
     def kill_holders(self):
@@ -217,7 +217,7 @@ class LeaseTest(unittest.TestCase):
         self.assertEqual(self.acquire(b).returncode, 0)
 
     def test_inactive_head_loses_turn_after_grace(self):
-        self.env["CLAUDE_LEASE_GRACE_SECONDS"] = "1"
+        self.env["AGENT_LEASE_GRACE_SECONDS"] = "1"
         a, b, c = Session(self, "a"), Session(self, "b"), Session(self, "c")
         self.acquire(a)
         self.assertEqual(self.acquire(b).returncode, 3)  # queued, never runs wait
@@ -298,7 +298,7 @@ class LeaseTest(unittest.TestCase):
             self.assertIn("does not parse", f.read())
 
     def test_status_hides_a_waiter_that_lost_its_turn(self):
-        self.env["CLAUDE_LEASE_GRACE_SECONDS"] = "1"
+        self.env["AGENT_LEASE_GRACE_SECONDS"] = "1"
         a, b = Session(self, "a"), Session(self, "b")
         self.acquire(a)
         self.acquire(b)
@@ -319,7 +319,7 @@ class LeaseTest(unittest.TestCase):
         out = a.bash("cd /x && make install")
         reason = out["hookSpecificOutput"]["permissionDecisionReason"]
         self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
-        self.assertIn("claude-lease acquire app", reason)
+        self.assertIn("agent-lease acquire app", reason)
 
     def test_pretooluse_allows_holder_and_names_holder_to_others(self):
         a, b = Session(self, "a"), Session(self, "b")
@@ -449,8 +449,8 @@ class LeaseTest(unittest.TestCase):
             "echo a#b; %s" % install,
             "echo \\#b; %s" % install,
             "echo '#'b; %s" % install,
-            "claude-lease status a#b; %s" % install,
-            "claude-lease status # note; x\n%s" % install,
+            "agent-lease status a#b; %s" % install,
+            "agent-lease status # note; x\n%s" % install,
             # In heredoc data a # line is data, and its $(...) still runs here.
             "cat <<EOF\n# $(%s)\nEOF" % install,
         ]
@@ -494,7 +494,7 @@ class LeaseTest(unittest.TestCase):
     def test_queue_entry_follows_the_session(self):
         a, b = Session(self, "a"), Session(self, "b")
         self.acquire(a)
-        repo = tempfile.mkdtemp(prefix="claude-lease-git-")
+        repo = tempfile.mkdtemp(prefix="agent-lease-git-")
         self.addCleanup(shutil.rmtree, repo, True)
         for args in (["init", "-q", "-b", "lease-test"],
                      ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"]):
@@ -505,7 +505,7 @@ class LeaseTest(unittest.TestCase):
         q = os.path.join(self.home, "state", "app", "queue")
         with open(os.path.join(q, os.listdir(q)[0])) as f:
             self.assertEqual(json.load(f)["branch"], "lease-test", "precondition: queued from a branch")
-        outside = tempfile.mkdtemp(prefix="claude-lease-nogit-")
+        outside = tempfile.mkdtemp(prefix="agent-lease-nogit-")
         self.addCleanup(shutil.rmtree, outside, True)
         p = subprocess.run([sys.executable, BIN, "acquire", "app", "--purpose", "second"],
                            env=b.env(), cwd=outside, capture_output=True, text=True)
@@ -549,8 +549,8 @@ class LeaseTest(unittest.TestCase):
 
     def test_pretooluse_lease_command_is_exempt_only_when_alone(self):
         a = Session(self, "a")
-        self.assertIsNone(a.bash("claude-lease acquire app --name x --purpose 'make install then verify'"))
-        self.assertIsNotNone(a.bash("claude-lease status && make install"))
+        self.assertIsNone(a.bash("agent-lease acquire app --name x --purpose 'make install then verify'"))
+        self.assertIsNotNone(a.bash("agent-lease status && make install"))
 
     def test_hook_fails_open(self):
         a = Session(self, "a")
