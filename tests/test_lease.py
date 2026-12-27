@@ -83,7 +83,7 @@ class LeaseTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.home, True)
         with open(os.path.join(self.home, "resources.json"), "w") as f:
             json.dump(CONFIG, f)
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE")}
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX"))}
         self.env.update(CLAUDE_LEASE_HOME=self.home, CLAUDE_LEASE_TICK_SECONDS="0.1",
                         CLAUDE_LEASE_GRACE_SECONDS="60", HOME=self.home)
         self.addCleanup(self.kill_holders)
@@ -154,7 +154,7 @@ class LeaseTest(unittest.TestCase):
         r = subprocess.run([sys.executable, BIN, "acquire", "app", "--purpose", "x"], env=self.env,
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 2)
-        self.assertIn("inside a Claude Code session", r.stderr)
+        self.assertIn("inside a Claude Code or Codex session", r.stderr)
 
     def test_release_wakes_background_waiter(self):
         a, b = Session(self, "a"), Session(self, "b")

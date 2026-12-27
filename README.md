@@ -1,7 +1,7 @@
 # claude-lease
 
 Advisory, queued leases on shared machine resources for concurrent Claude Code
-sessions on one host. Typical resources: an app that every worktree installs to
+and Codex sessions on one host. Typical resources: an app that every worktree installs to
 the same place (`make install` → `/Applications/…`), or full-screen computer use.
 
 Without it, sessions do not know about each other: one session's install
@@ -19,12 +19,80 @@ silently replaces the build another session is verifying. With it:
 - **Queueing, not grabbing.** First come, first served, with a time limit.
   `--urgent` (only for when the user says so) moves a session to the front of
   the queue; it never takes the lease away from its holder.
-- **Wake-up on release.** The waiting session runs `claude-lease wait` as a
-  background Bash task; it exits when it is that session's turn, which wakes
-  the session. Nothing depends on the holder remembering to send a message.
+- **Automatic lease handoff.** The waiting session runs `claude-lease wait` as
+  a background command; it acquires the lease and exits when its turn comes.
+  Default waits are silent in Codex. Collect the command result before using
+  the lease. For an idle session, opt in with `wait --resume`. Only a waiter
+  that actually blocked and won sends one directed `codex queue --resume`
+  for the entire request. It rechecks the grant after one second. A message
+  already submitted to Codex can arrive late, so check ownership on receipt.
 - **No stale locks.** The lease is an `flock` held by a detached process that
-  exits when the owning Claude Code process (`$CLAUDE_PID`) dies, when the lease
+  exits when the owning agent process dies, when the lease
   expires, or on release.
+
+## Guest and host concurrency
+
+Use `screen` for the physical desktop and `duo-app` for the installed host
+app. Release both before guest-only work. Different VMs can run concurrently
+with each other and with the host. Use the UUID from `vmpal_list_vms`.
+VM display names and paths are rejected because they can change or collide.
+
+Add this top-level section to resources.json and reinstall both hook sets.
+Replace the sample UUIDs with interchangeable machines. Omit capacity to
+allow any number of concurrent guest leases.
+
+```json
+{
+  "vmpal": {
+    "capacity": 2,
+    "pools": {
+      "test": [
+        "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+      ]
+    }
+  }
+}
+```
+
+```bash
+claude-lease acquire screen duo-app --purpose 'host acceptance'
+claude-lease release screen duo-app
+claude-lease acquire --pool test --purpose 'guest acceptance'
+# Use the UUID printed by ACQUIRED. Release the selected VM when done.
+claude-lease release vm:aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa
+claude-lease stats
+```
+
+Use a specific `vm:<UUID>` for a required original guest. The pool selects
+the first available member in configuration order. It does not start VMs or
+check guest health. Capacity counts leased guests, including explicit targets,
+independently of VM power state. Keep pool membership stable while waiting.
+
+Metadata queries are free. Guest actions, files, execution and snapshots
+require the VM lease. Foreground starts, show and window operations also
+require `screen`. Acquire both together for that phase and release `screen`
+as soon as possible. A macOS guest can need a visible window for screen
+tools. Avoid host focus changes during guest-only work. Hooks cover global
+and VM-specific VMPal MCP calls in clients that expose those calls to hooks.
+Other clients and direct shell automation must follow the protocol manually.
+
+For a queued request repeat the same targets with `wait`. A group takes
+all resources together with the shortest applicable TTL. Pending groups
+keep their FIFO place on each target. Unrelated work can proceed. Avoid
+holding a subset while waiting for the rest. Cancel a pending group with
+`release` on any member, or cancel a pool with `release --pool NAME`.
+Already running older wait processes retain their old notification behavior.
+When a new request queues behind a pre-upgrade holder, one temporary observer
+watches its holder record (kqueue on macOS, periodic checks elsewhere). It
+rechecks the queue on release without taking the desktop or VM lock. Renewals
+rearm the watch. The observer exits after handoff or cancellation. Grace runs
+from the scheduler observing the entire request ready, and is reset when the
+scheduler observes it blocked again.
+
+Local `events.jsonl` records timestamps, event types, resource classes,
+random request IDs and acquisition wait times. `stats` aggregates it since
+installation. VM IDs, purposes, session IDs and paths stay out of this log.
 
 ## Install
 
@@ -35,20 +103,35 @@ cd ~/Developer/github/claude-lease
 $EDITOR ~/.claude/lease/resources.json   # see examples/resources.json
 ./install.py --hooks --dry-run   # preview the hooks section
 ./install.py --hooks             # register the hooks in ~/.claude/settings.json (backs it up first)
+./install.py --codex-hooks       # register Codex's hooks in ~/.codex/hooks.json (respects CODEX_HOME)
+# Use --hooks --codex-hooks together to register both clients.
 ```
 
 The CLI is copied, not linked, so editing the checkout does not change what
 running sessions execute; re-run `./install.py` to ship a change (it refuses a
-file that does not parse). Re-run `./install.py --hooks` after changing any `"tool"` pattern: the
+file that does not parse). Re-run the appropriate hook-install command after changing any `"tool"` pattern: the
 `PreToolUse` matcher is built from them, so other tools never start the hook.
 `./install.py --remove-hooks` takes the hooks out again. Hooks are reloaded by
-running sessions within a couple of seconds.
+running Claude sessions within a couple of seconds. `--remove-codex-hooks`
+removes only the Codex entries, preserving unrelated hooks.
 
-Needs Python 3.9+ and Claude Code 2.1.214+ (`CLAUDE_PID`). Works on macOS and
+For Codex, review and trust the new definitions with `/hooks` in the CLI or
+Settings → Hooks in the desktop app. New or changed hooks are skipped until
+trusted; registration alone does not activate protection. Restart a client
+that has not loaded the updated hooks. Codex's `exec_command` (including calls
+from code mode) reaches `PreToolUse` as `Bash` with `tool_input.command`, so the
+existing Bash resource rules also cover Codex. See the
+[Codex hook reference](https://learn.chatgpt.com/docs/hooks).
+
+Both clients use the same `~/.claude/lease` directory (or the same
+`CLAUDE_LEASE_HOME` override). Do not give Codex a separate state directory:
+it would no longer contend with Claude for the same resources.
+
+Needs Python 3.9+ and Claude Code 2.1.214+ (`CLAUDE_PID`) or a Codex version
+supporting `PreToolUse` hooks. Works on macOS and
 Linux. Install it on every host whose resources need leases: an SSH session
 runs Claude Code on the remote host and reads that host's `~/.claude`.
-Cloud sessions run on Anthropic's machines and never touch this host's
-resources, so they do not take part.
+Cloud sessions on another host do not share this host's resources or leases.
 
 ## Configure
 
@@ -115,7 +198,7 @@ regex.
 Lease what is actually shared and for as long as it is shared: for an app that
 is the deploy *and* the verification after it, not the compile before it.
 
-## Use (what Claude does)
+## Use (what the agent does)
 
 ```bash
 claude-lease acquire duo-app --purpose 'verify #1312 tooltip'
@@ -142,34 +225,42 @@ claude-lease <command> --help     # the same usage text as claude-lease --help
   output, and left out of `--json` (see "Known limits").
 - Exit codes: 0 ok, 3 queued, 2 usage error, 1 failure.
 - `acquire`, `wait`, `release` and `renew` need to run inside a Claude Code
-  session (they read `CLAUDE_CODE_SESSION_ID` and `CLAUDE_PID`); elsewhere they
+  session (`CLAUDE_CODE_SESSION_ID` and `CLAUDE_PID`) or Codex session
+  (`CODEX_THREAD_ID`, with an owning `codex` process in the ancestry); elsewhere they
   exit 2 and say so. `status` works anywhere.
 
 `--name` is the session's name as `ListAgents` shows it, so a blocked session
 can `SendMessage` the holder. When it is left out, it is read from Claude Code's
 own session file `~/.claude/sessions/$CLAUDE_PID.json`; that file is not a
 documented interface, so this is only a fallback and an unreadable file just
-leaves the name empty.
+leaves the name empty. Codex defaults to `Codex <session-id-prefix>`; use
+`--name` to give a more useful label. No Claude environment variables need to
+be fabricated for Codex.
 
-The block message and the session-start context tell Claude all of this, so no
-CLAUDE.md instructions are needed.
+The block message and the session-start context explain the protocol.
 
 A queued session that has neither a running `wait` nor called `acquire` for
-120 s (`CLAUDE_LEASE_GRACE_SECONDS`) while the resource is free loses its turn:
+120 s (`CLAUDE_LEASE_GRACE_SECONDS`) while the full request is runnable loses its turn:
 it is removed from the queue, and has to `acquire` again, which puts it at the
 end.
-Waiters whose Claude Code process is gone are dropped. `status` and the hooks
-already show the queue without them; their queue files are deleted by the next
+Waiters whose owning agent process is gone are dropped. `status` and the hooks
+show the effective queue. The CLI removes expired groups together and prunes dead processes on the next
 `acquire`, `release` or check of any running `wait` (a running `wait` checks
 about once a second).
 
 A lease, and a place in the queue, belong to a session: the session ID
-(`$CLAUDE_CODE_SESSION_ID`; the hook uses the `session_id` of its input) says
-whose it is, and the lease ends when that session's Claude Code process
-(`$CLAUDE_PID`) exits. A subagent has its parent's session ID and process, so
+(`$CLAUDE_CODE_SESSION_ID` or `$CODEX_THREAD_ID`; the hook uses the `session_id`
+of its input) says whose it is, and the lease ends when the owning process
+exits. A subagent uses its parent's session ID, so
 it shares its parent's leases and place in the queue, and its default `--name`
 is the parent's. Each call records where the session is now: a queue entry
 shows the folder and branch of the session's latest `acquire` or `wait`.
+Codex hook registration records the parent session id under
+`codex-sessions/`, keeping subagent CLI calls consistent with their hook
+identity. When available, `CODEX_SESSION_ID` identifies the parent even before
+the first hook. Codex desktop threads may share a long-lived Codex process:
+`SessionEnd` and the lease deadline release each thread's lease even while
+that process remains alive. Old Claude lease and queue records remain valid.
 
 ## Guarantees and limits
 
@@ -216,7 +307,7 @@ Found by testing and left as they are for now.
 ## Test
 
 ```bash
-python3 -m unittest -v tests/test_lease.py
+python3 -m unittest -v tests/test_lease.py tests/test_codex.py tests/test_vm.py
 ```
 
 ## License

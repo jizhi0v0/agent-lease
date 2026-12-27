@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """claude-lease: advisory, queued leases on shared machine resources for
-concurrent Claude Code sessions on one host.
+concurrent Claude Code and Codex sessions on one host.
 
 A lease is held by a detached holder process that keeps an flock on the
 resource's lock file and exits (releasing it) when the owning Claude Code
 process dies, the lease expires, or the lease is released. Waiters queue
-first-come-first-served; `wait` is meant to run as a background Bash task so
-the waiting session is woken when it is its turn.
+first-come-first-served; `wait` can run in the background and returns when
+it has acquired the lease. Queued Codex waiters can opt into a resume message.
 
-Identity comes from variables Claude Code exports to Bash and hook
-subprocesses: CLAUDE_CODE_SESSION_ID, CLAUDE_PID, CLAUDE_CODE_MESSAGING_SOCKET.
+Claude Code supplies CLAUDE_CODE_SESSION_ID and CLAUDE_PID. Codex supplies
+CODEX_THREAD_ID; its owning process is found in the command's ancestry.
 """
 
 import contextlib
@@ -41,7 +41,12 @@ EXIT_USAGE = 2
 PROTOCOL = (
     "Protocol: before using a shared resource run `claude-lease acquire <resource> --purpose '<why>'`. "
     "If it prints QUEUED, run `claude-lease wait <resource> --purpose '<why>'` with "
-    "run_in_background and keep doing other work; you are woken when it is your turn. "
+    "run_in_background and keep doing other work. The command returns ACQUIRED when it is your turn; "
+    "collect its completion before using the resource. Wait is silent by default. Only use wait --resume if leaving Codex idle. "
+    "Request simultaneous resources together, e.g. acquire screen duo-app --purpose 'host UI'. "
+    "screen and duo-app protect the host only. For VMPal guest UI, exec, files and snapshots "
+    "use vm:<UUID> alone, or --pool NAME for interchangeable guests. Foregrounding a VM "
+    "also needs screen. Release host leases before guest-only phases. "
     "Run `claude-lease release <resource>` as soon as you are done (including verification); "
     "the same command leaves the queue if you no longer need it. "
     "`claude-lease renew <resource> --minutes N` makes the lease last until N minutes from now "
@@ -177,21 +182,96 @@ def registry_name(pid):
     return name if isinstance(name, str) else ""
 
 
-def identity(args):
+def codex_pid():
+    """Find the nearest Codex process, not the short-lived shell/hook runner.
+
+    Several desktop threads can share this process. SessionEnd and the lease
+    deadline still release a thread's lease independently of that process.
+    """
+    pid = os.getppid()
+    seen = set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        try:
+            row = subprocess.run(
+                ["ps", "-ww", "-p", str(pid), "-o", "ppid=", "-o", "comm="],
+                check=True, capture_output=True, text=True, timeout=2).stdout.strip()
+            parent, command = row.split(None, 1)
+            if os.path.basename(command) in ("codex", "codex.exe"):
+                return pid
+            pid = int(parent)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            break
+    return None
+
+
+def codex_record_path(thread):
+    # This is an environment/session identifier, never an arbitrary path.
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", thread):
+        raise ValueError("invalid CODEX_THREAD_ID")
+    return os.path.join(HOME, "codex-sessions", thread + ".json")
+
+
+def remember_codex_session(data):
+    """A subagent's hook uses the parent's session id. Keep CLI calls in sync.
+
+    Register before the lease-command exemption too: the first command in an
+    already-running thread may be `claude-lease acquire` after hooks are added.
+    """
+    thread = os.environ.get("CODEX_THREAD_ID")
+    if not thread or os.environ.get("CLAUDE_CODE_SESSION_ID"):
+        return
+    pid = codex_pid()
+    if not pid:
+        return
+    path = codex_record_path(thread)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    previous = read_json(path) or {}
+    saved = previous.get("session_id") if previous.get("owner_pid") == pid else None
+    sid = data.get("session_id") or saved or os.environ.get("CODEX_SESSION_ID") or thread
+    data["session_id"] = sid
+    record = {"session_id": sid, "owner_pid": pid}
+    if previous != record:
+        write_json(path, record)
+
+
+def session_identity():
     sid = os.environ.get("CLAUDE_CODE_SESSION_ID")
     pid = os.environ.get("CLAUDE_PID")
-    if not sid or not pid:
-        die("claude-lease must run inside a Claude Code session "
-            "(CLAUDE_CODE_SESSION_ID and CLAUDE_PID are not set).")
+    if sid and pid:
+        return sid, int(pid), "claude"
+    thread = os.environ.get("CODEX_THREAD_ID")
+    if thread:
+        pid = codex_pid()
+        if not pid:
+            die("CODEX_THREAD_ID is set, but no owning Codex process was found")
+        record = read_json(codex_record_path(thread))
+        if record and record.get("owner_pid") == pid:
+            return record["session_id"], pid, "codex"
+        return os.environ.get("CODEX_SESSION_ID") or thread, pid, "codex"
+    die("claude-lease must run inside a Claude Code or Codex session "
+        "(CLAUDE_CODE_SESSION_ID/CLAUDE_PID or CODEX_THREAD_ID is required).")
+
+
+def owner_pid(record):
+    # Existing on-disk Claude leases/queue entries remain readable after upgrade.
+    return record.get("owner_pid", record.get("claude_pid"))
+
+
+def identity(args):
+    sid, pid, agent = session_identity()
     branch = ""
     with contextlib.suppress(Exception):
         branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"],
                                 capture_output=True, text=True, timeout=2).stdout.strip()
     return {
         "session_id": sid,
-        "claude_pid": int(pid),
-        "name": args.get("name") or registry_name(pid),
-        "socket": os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET", ""),
+        # Pre-Codex waiters prune any queue entry without claude_pid.
+        "claude_pid": pid,
+        "owner_pid": pid,
+        "agent": agent,
+        "name": args.get("name") or (registry_name(pid) if agent == "claude" else "Codex " + sid[:8]),
+        "socket": os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET", "") if agent == "claude" else "",
         "cwd": os.getcwd(),
         "branch": branch,
         "host": socket.gethostname(),
@@ -219,13 +299,14 @@ def live_queue(res, held):
     whose Claude process is gone are dropped, and while the resource is free a
     head that has not been seen for GRACE seconds loses its turn."""
     q = queue(res)
-    kept = [e for e in q if pid_alive(e.get("claude_pid"))]
-    dropped = [e for e in q if not pid_alive(e.get("claude_pid"))]
+    kept = [e for e in q if pid_alive(owner_pid(e))]
+    dropped = [e for e in q if not pid_alive(owner_pid(e))]
     if not held:
         free_since = read_json(os.path.join(rdir(res), "free_since"))
         if not isinstance(free_since, (int, float)):
             free_since = now()
-        while kept and now() - max(free_since, kept[0].get("last_seen", 0)) > GRACE:
+        # New tickets are expired together by update_grace under the gate.
+        while kept and not kept[0].get("ticket") and now() - max(free_since, kept[0].get("last_seen", 0)) > GRACE:
             dropped.append(kept.pop(0))
     return kept, dropped
 
@@ -265,47 +346,363 @@ def touch(res, session_id):
             write_json(path, e)
 
 
-def try_acquire(res, ident, minutes, urgent=False):
-    """Returns (state, record): state is acquired | already | queued."""
-    d = rdir(res)
-    with mutex(res):
-        h = holder(res)
-        if h and h.get("session_id") == ident["session_id"]:
-            return "already", h
-        # No live holder record but the lock is taken: a holder between losing
-        # its record and exiting. Treat the resource as held.
-        held = h is not None or not lock_is_free(res)
-        if h is None:
-            remove(os.path.join(d, "holder.json"))
-        touch(res, ident["session_id"])
-        q = prune(res, held)
-        mine = [e for e in q if e.get("session_id") == ident["session_id"]]
-        if not held and (not q or (mine and q[0] is mine[0]) or urgent):
-            pid = spawn_holder(res, ident["claude_pid"])
+VM_ID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
+
+
+def vm_key(value):
+    if isinstance(value, str) and re.fullmatch(VM_ID, value.lower()):
+        return "vm:" + value.lower()
+    raise ConfigError("expected a VMPal VM UUID")
+
+
+def vm_options():
+    options = (read_json(CONFIG) or {}).get("vmpal", {})
+    if not isinstance(options, dict) or not isinstance(options.get("pools", {}), dict):
+        raise ConfigError("vmpal and pools must be objects")
+    limit = options.get("capacity", 1)
+    if type(limit) is not int or limit < 1:
+        raise ConfigError("vmpal.capacity must be a positive integer")
+    for members in options.get("pools", {}).values():
+        if not isinstance(members, list):
+            raise ConfigError("each pool must be an array of VM UUIDs")
+    return options
+
+
+def add_vms(config):
+    if os.path.isdir(STATE):
+        for key in os.listdir(STATE):
+            if re.fullmatch("vm:" + VM_ID, key):
+                config.setdefault(key, {})
+    for members in vm_options().get("pools", {}).values():
+        for value in members:
+            config.setdefault(vm_key(value), {})
+
+
+def targets(pos, opts, config):
+    if "pool" in opts:
+        if pos:
+            die("--pool selects one VM and cannot be combined with explicit resources")
+        pos = [vm_key(v) for v in vm_options().get("pools", {}).get(opts["pool"], [])]
+        if not pos:
+            die("unknown or empty VM pool")
+    if not pos:
+        die("which resource? configured: " + ", ".join(sorted(config)))
+    names = []
+    for name in pos:
+        if name.startswith("vm:"):
+            name = vm_key(name[3:])
+            config.setdefault(name, {})
+        known(name, config)
+        if name not in names:
+            names.append(name)
+    return names
+
+
+@contextlib.contextmanager
+def scheduler():
+    # Serialize scheduling decisions, never the work or a waiter's sleep.
+    # Retain per-resource mutexes for waiters running the previous CLI.
+    os.makedirs(STATE, exist_ok=True)
+    with open(os.path.join(STATE, ".scheduler"), "a") as gate:
+        fcntl.flock(gate, fcntl.LOCK_EX)
+        update_grace()
+        try:
+            yield
+        finally:
+            # Start the next head's grace period on release or cancellation.
+            update_grace()
+
+
+EVENTS = os.path.join(HOME, "events.jsonl")
+
+
+def event(kind, resources, record):
+    # No purpose, path, VM UUID, or stable user/session identifier.
+    data = dict(at=now(), event=kind, resources=[
+        "vm" if r.startswith("vm:") else r for r in resources],
+        request=record.get("ticket"))
+    if kind == "acquired":
+        data["wait_seconds"] = round(max(0, now() - record.get("enqueued_at", now())), 3)
+    with contextlib.suppress(OSError):
+        with open(EVENTS, "a") as log:
+            log.write(json.dumps(data) + "\n")
+
+
+def stats():
+    summary = {}
+    if os.path.exists(EVENTS):
+        with open(EVENTS) as log:
+            for line in log:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                key = "+".join(sorted(set(row["resources"])))
+                entry = summary.setdefault(key, dict(wait_seconds=0))
+                kind = row["event"]
+                entry[kind] = entry.get(kind, 0) + 1
+                entry["wait_seconds"] = round(entry["wait_seconds"] + row.get("wait_seconds", 0), 3)
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+def grant(names, ident, minutes, urgent, ticket, enqueued):
+    # Start all lock holders before publishing any grant.
+    records = {}
+    try:
+        for name in names:
+            pid = spawn_holder(name, owner_pid(ident))
             if pid is None:
-                die("could not start the holder process for %s" % res, 1)
-            rec = dict(ident, holder_pid=pid, acquired_at=now(),
-                       expires_at=now() + minutes * 60, urgent=bool(urgent))
-            write_json(os.path.join(d, "holder.json"), rec)
-            remove(os.path.join(d, "free_since"))
-            for e in mine:
+                die("could not start the holder process for %s" % name, 1)
+            records[name] = dict(ident, holder_pid=pid, urgent=urgent, ticket=ticket,
+                                 enqueued_at=enqueued)
+        if any(lock_is_free(n) or not pid_alive(rec["holder_pid"]) for n, rec in records.items()):
+            die("lost a holder before group publication", 1)
+        start = now()
+        for name, rec in records.items():
+            rec.update(acquired_at=start, expires_at=start + minutes * 60)
+            write_json(os.path.join(rdir(name), "holder.json"), rec)
+            remove(os.path.join(rdir(name), "free_since"))
+    except BaseException:
+        for name, rec in records.items():
+            remove(os.path.join(rdir(name), "holder.json"))
+            with contextlib.suppress(OSError):
+                os.kill(rec["holder_pid"], signal.SIGTERM)
+        raise
+    event("acquired", names, rec)
+    return rec
+
+
+def runnable_heads(config):
+    """Each runnable request once in FIFO order. Caller holds the gate."""
+    heads = {}
+    for name in config:
+        if holder(name):
+            continue
+        entries = [e for e in queue(name) if pid_alive(owner_pid(e))]
+        if entries:
+            heads[name] = entries[0]
+    ready = {}
+    for entry in heads.values():
+        ticket = entry.get("ticket")
+        if not ticket:
+            continue
+        if entry.get("pool") or all(heads.get(n, {}).get("ticket") == ticket
+                                    for n in entry["resources"]):
+            ready[ticket] = entry
+    return sorted(ready.values(), key=lambda e: (not e["urgent"], e["enqueued_at"]))
+
+
+def vm_slots(entry):
+    if entry.get("pool"):
+        return 1
+    return sum(n.startswith("vm:") for n in entry["resources"])
+
+
+def free_slots(config, limit):
+    return limit - sum(bool(holder(n)) for n in config if n.startswith("vm:"))
+
+
+def capacity_available(config, limit, count, ticket, urgent, enqueued):
+    free = free_slots(config, limit)
+    if not urgent:
+        for entry in runnable_heads(config):
+            if entry["ticket"] == ticket or (not entry["urgent"] and entry["enqueued_at"] >= enqueued):
+                break
+            free -= vm_slots(entry)
+    return count <= free
+
+
+def discard_ticket(entry):
+    for name in entry["resources"]:
+        with mutex(name):
+            for e in queue(name):
+                if e.get("ticket") == entry["ticket"]:
+                    remove(e["_file"])
+
+
+def reconcile(config, limit):
+    # A pre-upgrade client may have dropped an individual queue file. Do
+    # this before computing eligibility, even for entries behind a holder.
+    tickets = {}
+    for name in config:
+        for e in queue(name):
+            if e.get("ticket"):
+                _, legs = tickets.setdefault(e["ticket"], (e, set()))
+                legs.add(name)
+    watched = set()
+    for entry, legs in tickets.values():
+        if (legs != set(entry["resources"]) or (limit and vm_slots(entry) > limit)
+                or not pid_alive(owner_pid(entry))):
+            discard_ticket(entry)
+            continue
+        for name in legs - watched:
+            watched.add(name)
+            h = holder(name)
+            if h and not h.get("ticket"):
+                observe_legacy(name, h["holder_pid"])
+
+
+def observe_legacy(name, pid):
+    """Start one detached observer for this resource, under the scheduler.
+    An inherited sidecar flock deduplicates observers without ever taking
+    the resource lock or delaying handoff to a waiter.
+    """
+    with open(os.path.join(rdir(name), "observer"), "a") as guard:
+        try:
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "_observe",
+                          name, str(pid), str(guard.fileno())],
+                         pass_fds=(guard.fileno(),), start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+
+
+def wait_for_legacy_release(path, pid):
+    """A renewal replaces the inode, so re-open and verify after each event.
+    Also check liveness in case the holder exits without removing its file.
+    """
+    queued = os.path.join(os.path.dirname(path), "queue")
+    while True:
+        try:
+            if not any((read_json(os.path.join(queued, item)) or {}).get("ticket")
+                       for item in os.listdir(queued) if item.endswith(".json")):
+                return
+            with open(path) as record, contextlib.ExitStack() as stack:
+                if hasattr(select, "kqueue"):
+                    events = stack.enter_context(contextlib.closing(select.kqueue()))
+                    change = select.kevent(record.fileno(), filter=select.KQ_FILTER_VNODE,
+                                           flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                                           fflags=select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME)
+                    events.control([change], 0, 0)
+                if not os.path.samestat(os.fstat(record.fileno()), os.stat(path)):
+                    continue
+                if json.load(record).get("holder_pid") != pid or not pid_alive(pid):
+                    return
+                if hasattr(select, "kqueue"):
+                    events.control(None, 1, 1)
+                else:
+                    time.sleep(min(.1, TICK))
+        except FileNotFoundError:
+            return
+
+
+def legacy_observer(name, pid, fd):
+    directory = os.path.join(STATE, name)
+    wait_for_legacy_release(os.path.join(directory, "holder.json"), pid)
+    if not os.path.isdir(directory):
+        return
+    # Unlock before re-evaluating: if another legacy holder already took
+    # over, this pass must be able to register its successor.
+    os.close(fd)
+    with scheduler():
+        pass
+
+
+def update_grace():
+    # The grace clock is per request. A group blocked on another member or
+    # a capacity slot cannot lose just one leg, even when that leg is free.
+    config = load_config()
+    add_vms(config)
+    path = os.path.join(STATE, ".grace.json")
+    clocks = read_json(path) or {}
+    active = {}
+    limit = vm_options().get("capacity")
+    reconcile(config, limit)
+    free = free_slots(config, limit) if limit else float("inf")
+    for entry in runnable_heads(config):
+        count = vm_slots(entry)
+        ticket = entry["ticket"]
+        free -= count
+        if count and free < 0:
+            continue
+        since = clocks.get(ticket, now())
+        if now() - max(since, entry["last_seen"]) <= GRACE:
+            active[ticket] = since
+            continue
+        discard_ticket(entry)
+    if active != clocks:
+        write_json(path, active)
+
+
+def attempt(names, opts, ident, minutes, expected, config):
+    sid = ident["session_id"]
+    pool = opts.get("pool")
+    request = sorted(names)
+    with scheduler(), contextlib.ExitStack() as locks:
+        add_vms(config)
+        for name in request:
+            locks.enter_context(mutex(name))
+        holders = {name: holder(name) for name in names}
+        owned = [n for n, h in holders.items() if h and h["session_id"] == sid]
+        if owned and (pool or len(owned) == len(names)):
+            if expected and any(holders[n].get("ticket") != expected for n in owned):
+                die("wait superseded", 1)
+            return "already", owned[:1] if pool else owned, holders[owned[0]]
+        if owned:
+            die("release overlapping leases before requesting a group")
+        mine, available, queues = {}, [], {}
+        urgent = bool(opts.get("urgent"))
+        for name in names:
+            held = holders[name] is not None or not lock_is_free(name)
+            touch(name, sid)
+            q = queues[name] = prune(name, held)
+            for e in q:
+                if e["session_id"] == sid:
+                    if e.get("resources", [name]) != request or e.get("pool") != pool:
+                        die("overlapping queue request, release it before changing targets")
+                    mine[name] = e
+            if not held and (not q or q[0] is mine.get(name) or urgent):
+                available.append(name)
+        if mine and len(mine) < len(names) and not expected:
+            # Losing one position invalidates the entire original timestamp.
+            for name, e in mine.items():
                 remove(e["_file"])
-            return "acquired", rec
-        if mine:
-            entry = mine[0]
-            path = entry.pop("_file")
-            # Where the session is now (cwd, branch, socket) always replaces the
-            # old values, even when empty (cwd outside a git repo: no branch);
-            # name and purpose are kept when this call did not give new ones.
-            entry.update({k: v for k, v in ident.items() if v or k not in ("name", "purpose")})
+                if len(queues[name]) > 1 and name in available and not urgent:
+                    available.remove(name)
+            mine.clear()
+        previous = next(iter(mine.values()), {})
+        if expected and (len(mine) != len(names) or
+                         any(e.get("ticket") != expected for e in mine.values())):
+            die("wait cancelled or superseded", 1)
+        ticket = previous.get("ticket") or os.urandom(12).hex()
+        enqueued = previous.get("enqueued_at", now())
+        selected = available[:1] if pool else available
+        limit = vm_options().get("capacity")
+        count = sum(n.startswith("vm:") for n in selected)
+        if limit and not pool and sum(n.startswith("vm:") for n in names) > limit:
+            die("request exceeds VM capacity")
+        if limit and count and not capacity_available(config, limit, count, ticket,
+                                                     urgent or previous.get("urgent"), enqueued):
+            selected = []
+        if selected and (pool or len(selected) == len(names)):
+            rec = grant(selected, dict(ident, pool=pool, resources=selected), minutes, urgent, ticket, enqueued)
+            for e in mine.values():
+                remove(e["_file"])
+            return "acquired", selected, rec
+        stamp = 0 if urgent or previous.get("urgent") else int(enqueued * 1e6)
+        for name in names:
+            entry = dict(ident, enqueued_at=enqueued, last_seen=now(), urgent=stamp == 0,
+                         resources=request, ticket=ticket, pool=pool)
+            old = mine.get(name, {})
+            for key in ("name", "purpose"):
+                if not entry[key] and old.get(key):
+                    entry[key] = old[key]
+            path = os.path.join(rdir(name), "queue", "%020d-%s.json" % (stamp, sid))
+            if old and not urgent:
+                path = old["_file"]
             write_json(path, entry)
-        else:
-            prefix = "%020d" % (0 if urgent else int(now() * 1e6))
-            entry = dict(ident, enqueued_at=now(), last_seen=now(), urgent=bool(urgent))
-            write_json(os.path.join(d, "queue", "%s-%s.json" % (prefix, ident["session_id"])), entry)
-        q = queue(res)
-        pos = next(i for i, e in enumerate(q) if e.get("session_id") == ident["session_id"]) + 1
-        return "queued", {"position": pos, "holder": h, "queue_length": len(q)}
+            if old and path != old["_file"]:
+                remove(old["_file"])
+        if not mine:
+            event("queued", names, entry)
+        blocked = next((n for n in names if n not in available), names[0])
+        q = queue(blocked)
+        index = next(i for i, e in enumerate(q) if e["session_id"] == sid)
+        return "queued", names, dict(position=index + 1, queue_length=len(q),
+                                     holder=holders[blocked], ticket=ticket)
 
 
 def release(res, session_id):
@@ -341,7 +738,7 @@ def hold(res, claude_pid):
     os.dup2(devnull, 1)
     me = os.getpid()
     claimed = False
-    started = now()
+    publisher = os.getppid()
     try:
         while True:
             time.sleep(TICK)
@@ -352,7 +749,7 @@ def hold(res, claude_pid):
                 claimed = True
                 if now() > float(h.get("expires_at", 0)):
                     break
-            elif claimed or now() - started > 10:
+            elif claimed or os.getppid() != publisher or publisher == 1:
                 # Released (record removed or replaced), or the process that
                 # spawned us never wrote the record.
                 break
@@ -362,6 +759,10 @@ def hold(res, claude_pid):
             remove(os.path.join(d, "holder.json"))
         write_json(os.path.join(d, "free_since"), now())
         fcntl.flock(f, fcntl.LOCK_UN)
+    # Natural expiry / agent death can promote a group or a disjoint
+    # capacity waiter. Explicit release already runs inside the scheduler.
+    with scheduler():
+        pass
 
 
 # ---------------------------------------------------------------- commands
@@ -371,9 +772,9 @@ def parse(argv):
     pos, opts = [], {}
     it = iter(argv)
     for a in it:
-        if a in ("--urgent", "--json"):
+        if a in ("--urgent", "--json", "--resume"):
             opts[a[2:]] = True
-        elif a in ("--name", "--purpose", "--minutes"):
+        elif a in ("--name", "--purpose", "--minutes", "--pool"):
             try:
                 opts[a[2:]] = next(it)
             except StopIteration:
@@ -419,55 +820,102 @@ def report_queued(res, info):
     print("Run `claude-lease wait %s` with the same flags as a background task and continue other work." % res)
 
 
-def cmd_acquire(pos, opts, config):
-    res = need_resource(pos, config, on_this_host=True)
-    if not opts.get("purpose"):
-        die("--purpose is required so other sessions can see why you hold %s" % res)
+def request_leases(cmd, names, opts, config):
+    for name in names:
+        need_resource([name], config, on_this_host=True)
+    if cmd == "acquire" and not opts.get("purpose"):
+        die("--purpose is required so other sessions can see why you hold %s" % " ".join(names))
     ident = identity(opts)
-    state, info = try_acquire(res, ident, minutes_for(opts, config[res]), urgent=opts.get("urgent"))
-    if state in ("acquired", "already"):
-        print("%s %s until %s. Release with `claude-lease release %s` when done."
-              % ("ACQUIRED" if state == "acquired" else "ALREADY HELD", res, hhmm(info["expires_at"]), res))
-        return 0
-    report_queued(res, info)
-    return EXIT_QUEUED
-
-
-def cmd_wait(pos, opts, config):
-    res = need_resource(pos, config, on_this_host=True)
-    ident = identity(opts)
-    minutes = minutes_for(opts, config[res])
+    minutes = min(minutes_for(opts, config[n]) for n in names)
+    expected = None
     while True:
-        state, info = try_acquire(res, ident, minutes, urgent=opts.get("urgent"))
-        if state in ("acquired", "already"):
-            print("ACQUIRED %s until %s (your turn came). Release with `claude-lease release %s` when done."
-                  % (res, hhmm(info["expires_at"]), res))
-            return 0
-        if not pid_alive(ident["claude_pid"]):
+        if not pid_alive(owner_pid(ident)):
             return 1
+        state, selected, info = attempt(names, opts, ident, minutes, expected, config)
+        label = " ".join(selected)
+        if state != "queued":
+            print("%s %s until %s. Release with `claude-lease release %s` when done."
+                  % ("ACQUIRED" if state == "acquired" or cmd == "wait" else "ALREADY HELD",
+                     label, hhmm(info["expires_at"]), label), flush=True)
+            if (expected and state == "acquired" and opts.get("resume")
+                    and ident["agent"] == "codex"):
+                # Give foreground consumers a chance to release. Never wake for
+                # a replacement grant, even when the session id is unchanged.
+                time.sleep(1)
+                with scheduler():
+                    current = [holder(n) for n in selected]
+                    valid = all(h and h.get("ticket") == expected and h["expires_at"] > now()
+                                and pid_alive(owner_pid(h)) for h in current)
+                if valid:
+                    notify_codex_waiter(label, ident)
+            return 0
+        if cmd == "acquire":
+            report_queued("--pool " + opts["pool"] if "pool" in opts else label, info)
+            return EXIT_QUEUED
+        expected = info["ticket"]
         time.sleep(TICK)
 
 
-def cmd_release(pos, opts, config):
-    res = need_resource(pos, config)
-    sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or die("not inside a Claude Code session")
-    nxt = release(res, sid)
-    if nxt is not None:
-        print("RELEASED %s.%s" % (res, (" Next in line: %s." % who(nxt[0])) if nxt else ""))
-        return 0
-    with mutex(res):
-        for e in queue(res):
-            if e.get("session_id") == sid:
-                remove(e["_file"])
-                print("LEFT the queue for %s." % res)
-                return 0
-    print("You do not hold %s." % res)
-    return 1
+def release_all(names, sid, quiet=False):
+    changed = False
+    tickets = set()
+    for name in names:
+        h = holder(name)
+        nxt = release(name, sid)
+        if nxt is not None:
+            changed = True
+            group = (h or {}).get("resources", [name])
+            if not any((holder(n) or {}).get("ticket") == (h or {}).get("ticket")
+                       for n in group if n != name):
+                event("released", group, h or {})
+            if not quiet:
+                print("RELEASED %s.%s" % (name, (" Next in line: %s." % who(nxt[0])) if nxt else ""))
+        with mutex(name):
+            for e in queue(name):
+                if e.get("session_id") == sid:
+                    remove(e["_file"])
+                    changed = True
+                    if e.get("ticket") not in tickets:
+                        event("cancelled", e.get("resources", [name]), e)
+                    if e.get("ticket"):
+                        tickets.add(e["ticket"])
+                    if not quiet:
+                        print("LEFT the queue for %s." % name)
+    # Cancelling any leg cancels the whole pending group or pool.
+    if tickets:
+        for name in os.listdir(STATE):
+            if name not in names and os.path.isdir(os.path.join(STATE, name, "queue")):
+                with mutex(name):
+                    for e in queue(name):
+                        if e.get("ticket") in tickets and e["session_id"] == sid:
+                            remove(e["_file"])
+    if not changed and not quiet:
+        print("You do not hold %s." % " ".join(names))
+    return 0 if changed else 1
+
+
+def notify_codex_waiter(res, ident):
+    """A completed exec command alone does not resume an idle Codex thread."""
+    message = (
+        "[claude-lease] ACQUIRED " + json.dumps(res) + " by your background waiter. "
+        "Continue the work that was waiting for this lease. Before using it, "
+        "check `claude-lease status` to confirm it is still yours; release it when done."
+    )
+    try:
+        result = subprocess.run(
+            ["codex", "queue", "--thread", ident["session_id"], "--message", message, "--resume"],
+            capture_output=True, text=True, timeout=15)
+        if result.returncode or result.stderr.strip():
+            detail = result.stderr.strip() or result.stdout.strip() or "exit %s" % result.returncode
+            print("claude-lease: lease acquired; Codex resume notice: " + detail, file=sys.stderr)
+    except (OSError, subprocess.SubprocessError) as error:
+        # Notification failure must not disguise a successfully acquired lease.
+        print("claude-lease: lease acquired, but could not notify Codex: " + str(error), file=sys.stderr)
 
 
 def cmd_renew(pos, opts, config):
     res = need_resource(pos, config)
-    sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or die("not inside a Claude Code session")
+    sid, _, _ = session_identity()
     minutes = minutes_for(opts, config[res])
     with mutex(res):
         h = holder(res)
@@ -796,6 +1244,51 @@ def matches(spec, tool, text, segments=None):
     return False
 
 
+def vm_guard(tool, tin, config):
+    match = re.fullmatch(r"mcp__vmpal(?:_([a-zA-Z0-9._-]+))?__vmpal_(\w+)", tool)
+    if not match:
+        return None
+    server, action = match.groups()
+    if action in ("list_vms", "get_vm", "status", "snapshots", "list_systems", "get_library",
+                  "cli_help", "list_runs", "get_run_log"):
+        return None
+    try:
+        if action == "run_script":
+            if any(not isinstance(tin.get(k, []), list) for k in ("vms", "inPlace")):
+                return "Specify VM target arrays using UUIDs."
+            guests = tin.get("vms", []) + tin.get("inPlace", [])
+            if not guests and not tin.get("host"):
+                return "Specify explicit UUID targets for this VMPal script."
+            needed = list(dict.fromkeys(vm_key(v) for v in guests))
+        elif server or "vm" in tin:
+            needed = [vm_key(server.replace("_", "-") if server else tin["vm"])]
+        elif action in ("create_vm", "import_vm", "add_location", "remove_location",
+                        "cancel", "collect_diagnostics", "delete_base_os", "update_defaults",
+                        "stop_runs", "remove_volume", "get_image_tags", "pull_image",
+                        "remove_image", "search_images", "create_script", "delete_script",
+                        "duplicate_script", "get_script", "list_scripts", "move_script",
+                        "update_script", "container_exec", "container_result", "get_container",
+                        "get_container_logs", "get_containers_settings", "list_containers",
+                        "remove_container", "restart_container", "run_container", "start_container",
+                        "stop_container", "update_containers_settings", "create_sandbox",
+                        "delete_sandbox", "get_sandbox", "list_sandboxes", "sandbox_copy",
+                        "sandbox_exec", "sandbox_result"):
+            # Library, container and sandbox operations have no guest target.
+            return None
+        else:
+            return "Specify the target VM UUID."
+    except ConfigError:
+        return ("Use the VM UUID from vmpal_list_vms instead of a display name, "
+                "then acquire vm:<UUID> before operating this guest.")
+    if action in ("show_vm", "window") or (action in ("start", "start_vm") and not tin.get("background")):
+        needed.append("screen")
+    for key in needed:
+        if key == "screen" and (key not in config or not present(config[key])):
+            return "Configure screen before bringing a guest to the foreground."
+        config.setdefault(key, {})
+    return needed
+
+
 def hook_pretooluse(data, config):
     tool = data.get("tool_name") or ""
     tin = data.get("tool_input") or {}
@@ -803,14 +1296,22 @@ def hook_pretooluse(data, config):
     if tool == "Bash" and is_lease_only(text):
         return None
     segments = simple_commands(text) if tool == "Bash" else None
-    sid = data.get("session_id") or os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    sid = data.get("session_id") or os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CODEX_SESSION_ID") or os.environ.get("CODEX_THREAD_ID", "")
     reasons = []
+    missing = []
+    needed = vm_guard(tool, tin, config)
+    if isinstance(needed, str):
+        reasons.append(needed)
+        needed = []
     for res, spec in sorted(config.items()):
+        if needed and res in needed:
+            spec = dict(spec, match=[{"tool": ".*"}])
         if not present(spec) or not matches(spec, tool, text, segments):
             continue
         h = holder(res)
         if h and h.get("session_id") == sid:
             continue
+        missing.append(res)
         waiting, _ = live_queue(res, h is not None)
         mine = next((i for i, e in enumerate(waiting) if e.get("session_id") == sid), None)
         desc = (" (%s)" % spec["description"]) if spec.get("description") else ""
@@ -821,20 +1322,22 @@ def hook_pretooluse(data, config):
                    % (res, desc, who(h), h.get("purpose") or "?", hhmm(h.get("acquired_at")),
                       hhmm(h.get("expires_at"))))
         else:
-            msg = "[claude-lease] %s%s is shared by every Claude session on this machine and is free. " % (res, desc)
+            msg = "[claude-lease] %s%s is shared by every Claude Code and Codex session on this machine and is free. " % (res, desc)
         if mine is not None:
             msg += ("You are already in the queue at position %d of %d. Make sure %s is running and "
-                    "do other work until it wakes you." % (mine + 1, len(waiting), wait))
+                    "collect its completion before using the resource." % (mine + 1, len(waiting), wait))
         elif h or waiting:
             msg += ("%d other session(s) are waiting. Join the queue with %s; if it prints QUEUED, run %s "
-                    "and do other work until it wakes you." % (len(waiting), acquire, wait))
+                    "and collect its completion before using the resource." % (len(waiting), acquire, wait))
         else:
             msg += "Take the lease first with %s, then retry." % acquire
         msg += (" Release with `claude-lease release %s` as soon as you are done (including verification). "
                 "Do not work around the lease." % res)
-        if h and h.get("name"):
+        if h and h.get("name") and h.get("agent", "claude") == "claude":
             msg += " To coordinate, SendMessage to %s." % h["name"]
         reasons.append(msg)
+    if len(missing) > 1:
+        reasons.append("Request together: claude-lease acquire " + " ".join(missing) + " --purpose '<why>'")
     if not reasons:
         return None
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
@@ -844,22 +1347,22 @@ def hook_pretooluse(data, config):
 
 def hook_sessionstart(data, config):
     snap = snapshot(config)
-    if not snap:
+    pools = vm_options().get("pools", {})
+    if not snap and not pools:
         return None
     ctx = ("[claude-lease] Shared resources on this machine:\n%s\n%s" % (describe(snap), PROTOCOL))
+    if pools:
+        ctx += " VM pools: " + ", ".join(sorted(pools)) + "."
     return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}}
 
 
 def hook_sessionend(data, config):
-    sid = data.get("session_id") or os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    sid = data.get("session_id") or os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CODEX_SESSION_ID") or os.environ.get("CODEX_THREAD_ID", "")
     if not sid:
         return None
-    for res in config:
-        release(res, sid)
-        with mutex(res):
-            for e in queue(res):
-                if e.get("session_id") == sid:
-                    remove(e["_file"])
+    release_all(list(config), sid, quiet=True)
+    if os.environ.get("CODEX_THREAD_ID") and not os.environ.get("CLAUDE_CODE_SESSION_ID"):
+        remove(codex_record_path(os.environ["CODEX_THREAD_ID"]))
     return None
 
 
@@ -871,7 +1374,11 @@ def cmd_hook(pos):
     try:
         raw = sys.stdin.read()
         data = json.loads(raw) if raw.strip() else {}
-        out = HOOKS[pos[0]](data, load_config())
+        remember_codex_session(data)
+        with scheduler():
+            config = load_config()
+            add_vms(config)
+            out = HOOKS[pos[0]](data, config)
         if out:
             print(json.dumps(out))
     except Exception as e:  # noqa: BLE001 — fail open, but leave a trace
@@ -890,9 +1397,13 @@ USAGE = """usage:
   claude-lease release <resource>
   claude-lease renew   <resource> [--minutes N]
   claude-lease status  [resource...] [--json]
+  claude-lease stats
   claude-lease hook    pretooluse|sessionstart|sessionend                  (stdin: hook JSON)
 
---name defaults to the session's name in ~/.claude/sessions/$CLAUDE_PID.json.
+Use multiple resource names for an atomic acquisition, vm:<UUID> for a guest,
+or --pool NAME to choose an available guest. wait --resume opts into a Codex
+wake-up after blocking. Default wait only reports completion on stdout.
+--name defaults to Claude's session registry name, or Codex's session id prefix.
 Exit codes: 0 ok, 3 queued, 2 usage error, 1 failure."""
 
 
@@ -905,19 +1416,44 @@ def main(argv):
         if not rest or rest[0] not in HOOKS:
             die("hook needs one of: " + ", ".join(HOOKS))
         return cmd_hook(rest)
+    if cmd == "_observe":
+        legacy_observer(rest[0], int(rest[1]), int(rest[2]))
+        return 0
     if cmd == "_hold":
         hold(rest[0], int(rest[1]))
         return 0
+    if cmd not in ("acquire", "wait", "release", "renew", "status", "stats"):
+        die("unknown command %r" % cmd)
     pos, opts = parse(rest)
     try:
         config = load_config()
     except ConfigError as e:
         die(str(e), 1)
-    commands = {"acquire": cmd_acquire, "wait": cmd_wait, "release": cmd_release,
-                "renew": cmd_renew, "status": cmd_status}
-    if cmd not in commands:
-        die("unknown command %r\n%s" % (cmd, USAGE))
-    return commands[cmd](pos, opts, config)
+    try:
+        if cmd in ("acquire", "wait"):
+            return request_leases(cmd, targets(pos, opts, config), opts, config)
+        with scheduler():
+            add_vms(config)
+            if cmd == "stats":
+                return stats()
+            if cmd == "status" and not pos and "pool" not in opts:
+                return cmd_status([], opts, config)
+            names = targets(pos, opts, config)
+            if "pool" in opts and cmd in ("release", "renew"):
+                sid = session_identity()[0]
+                names = [n for n in names if any(
+                    rec.get("pool") == opts["pool"] and rec.get("session_id") == sid
+                    for rec in [(holder(n) or {})] + queue(n))]
+                if not names:
+                    die("no matching pool request; use the explicit VM resource", 1)
+            if cmd == "status":
+                return cmd_status(names, opts, config)
+            if cmd == "release":
+                return release_all(names, session_identity()[0])
+            if cmd == "renew":
+                return max(cmd_renew([n], opts, config) for n in names)
+    except ConfigError as e:
+        die(str(e))
 
 
 if __name__ == "__main__":

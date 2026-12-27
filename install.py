@@ -5,15 +5,19 @@
                                    changes nothing until the next install), create an
                                    empty resources.json
   ./install.py --hooks             also register the hooks in ~/.claude/settings.json
+  ./install.py --codex-hooks       register hooks in $CODEX_HOME/hooks.json (~/.codex)
+  ./install.py --hooks --codex-hooks  register both, sharing the same lease state
   ./install.py --hooks --dry-run   print what --hooks would write, change nothing
   ./install.py --settings PATH     register the hooks in another settings file
   ./install.py --remove-hooks      take the hooks out again
+  ./install.py --remove-codex-hooks take only Codex's hooks out again
 
 Re-run with --hooks after changing the "tool" patterns in resources.json: the
 PreToolUse matcher is built from them so other tools never start the hook.
 """
 
 import json
+from pathlib import Path
 import os
 import shutil
 import sys
@@ -60,7 +64,7 @@ def install_cli():
 def ensure_config():
     os.makedirs(HOME, exist_ok=True)
     if os.path.exists(CONFIG):
-        json.load(open(CONFIG))  # fail loudly on a broken file
+        json.loads(Path(CONFIG).read_text())  # fail loudly on a broken file
         print("Config kept: %s" % CONFIG)
         return
     with open(CONFIG, "w") as f:
@@ -70,7 +74,7 @@ def ensure_config():
 
 
 def matcher():
-    resources = (json.load(open(CONFIG)).get("resources") or {}) if os.path.exists(CONFIG) else {}
+    resources = (json.loads(Path(CONFIG).read_text()).get("resources") or {}) if os.path.exists(CONFIG) else {}
     tools = []
     for spec in resources.values():
         for rule in spec.get("match") or []:
@@ -92,20 +96,26 @@ def without_ours(hooks):
     return out
 
 
-def ours(match):
-    cmd = lambda ev: {"type": "command", "command": "%s hook %s" % (LINK, ev), "timeout": 10}
+def ours(match, codex=False):
+    cmd = lambda ev: {"type": "command", "command": "%s hook %s" % (LINK, ev),
+                      "timeout": 3 if codex and ev == "sessionend" else 10}
     h = {"SessionStart": [{"hooks": [cmd("sessionstart")]}],
          "SessionEnd": [{"hooks": [cmd("sessionend")]}]}
     if match:
         h["PreToolUse"] = [{"matcher": match, "hooks": [cmd("pretooluse")]}]
+    # A separate group preserves the trusted matcher for existing host rules.
+    if os.path.exists(CONFIG) and "vmpal" in json.loads(Path(CONFIG).read_text()):
+        h.setdefault("PreToolUse", []).append({
+            "matcher": r"^mcp__vmpal(_[a-zA-Z0-9._-]+)?__vmpal_.*$",
+            "hooks": [cmd("pretooluse")]})
     return h
 
 
-def write_settings(path, remove, dry_run):
-    settings = json.load(open(path)) if os.path.exists(path) else {}
+def write_settings(path, remove, dry_run, codex=False):
+    settings = json.loads(Path(path).read_text()) if os.path.exists(path) else {}
     hooks = without_ours(settings.get("hooks") or {})
     if not remove:
-        for event, groups in ours(matcher()).items():
+        for event, groups in ours(matcher(), codex=codex).items():
             hooks.setdefault(event, []).extend(groups)
     new = dict(settings)
     if hooks:
@@ -127,7 +137,7 @@ def write_settings(path, remove, dry_run):
     tmp = path + ".claude-lease.tmp"
     with open(tmp, "w") as f:
         f.write(text)
-    json.load(open(tmp))
+    json.loads(Path(tmp).read_text())
     os.replace(tmp, path)
     print("%s claude-lease hooks in %s" % ("Removed" if remove else "Registered", path))
 
@@ -145,6 +155,12 @@ def main(argv):
         ensure_config()
     if "--hooks" in argv or "--remove-hooks" in argv or "--settings" in argv:
         write_settings(settings, "--remove-hooks" in argv, dry)
+    if "--codex-hooks" in argv or "--remove-codex-hooks" in argv:
+        codex_settings = os.path.join(os.path.expanduser(os.environ.get("CODEX_HOME", "~/.codex")), "hooks.json")
+        remove = "--remove-codex-hooks" in argv
+        write_settings(codex_settings, remove, dry, codex=True)
+        if not remove and not dry:
+            print("Codex: review and trust the new hooks with /hooks (or Settings > Hooks) before use.")
 
 
 if __name__ == "__main__":

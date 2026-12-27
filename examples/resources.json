@@ -20,5 +20,9 @@
         }
       ]
     }
+  },
+  "vmpal": {
+    "capacity": 2,
+    "pools": {}
   }
 }
