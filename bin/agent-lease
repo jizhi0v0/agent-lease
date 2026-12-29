@@ -51,6 +51,11 @@ DEFAULT_MINUTES = 20.0
 EXIT_QUEUED = 3
 EXIT_USAGE = 2
 
+SCREEN_GUIDANCE = (
+    "Run `agent-lease release screen` immediately after the last host UI check, "
+    "before logs, builds or reporting. Keep any still-needed app or VM lease."
+)
+
 PROTOCOL = (
     "Protocol: before using a shared resource run `agent-lease acquire <resource> --purpose '<why>'`. "
     "If it prints QUEUED, run `agent-lease wait <resource> --purpose '<why>'` with "
@@ -59,7 +64,7 @@ PROTOCOL = (
     "Request simultaneous resources together, e.g. acquire screen duo-app --purpose 'host UI'. "
     "screen and duo-app protect the host only. For VMPal guest UI, exec, files and snapshots "
     "use vm:<UUID> alone, or --pool NAME for interchangeable guests. Foregrounding a VM "
-    "also needs screen. Release host leases before guest-only phases. "
+    "also needs screen. " + SCREEN_GUIDANCE + " Release host leases before guest-only phases. "
     "Run `agent-lease release <resource>` as soon as you are done (including verification); "
     "the same command leaves the queue if you no longer need it. "
     "`agent-lease renew <resource> --minutes N` makes the lease last until N minutes from now "
@@ -429,6 +434,37 @@ def scheduler():
 EVENTS = os.path.join(HOME, "events.jsonl")
 
 
+WAKE = os.path.join(STATE, ".wake")
+
+
+def wake_waiters():
+    # A single pulse also reaches groups and disjoint VM capacity waiters.
+    if hasattr(select, "kqueue"):
+        with contextlib.suppress(OSError), open(WAKE, "r+b") as pulse:
+            pulse.write(b"1")
+
+
+@contextlib.contextmanager
+def waiter_events(enabled):
+    # Arm before checking eligibility so a release between attempt and
+    # sleep remains pending. Keep the tick for old clients and dead owners.
+    with contextlib.ExitStack() as stack:
+        events = None
+        if enabled and hasattr(select, "kqueue"):
+            try:
+                os.makedirs(STATE, exist_ok=True)
+                pulse = stack.enter_context(open(WAKE, "a+b"))
+                watcher = stack.enter_context(contextlib.closing(select.kqueue()))
+                change = select.kevent(pulse.fileno(), filter=select.KQ_FILTER_VNODE,
+                                       flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                                       fflags=select.KQ_NOTE_WRITE)
+                watcher.control([change], 0, 0)
+                events = watcher
+            except OSError:
+                pass
+        yield events
+
+
 def event(kind, resources, record):
     # No purpose, path, VM UUID, or stable user/session identifier.
     data = dict(at=now(), event=kind, resources=[
@@ -436,9 +472,23 @@ def event(kind, resources, record):
         request=record.get("ticket"))
     if kind == "acquired":
         data["wait_seconds"] = round(max(0, now() - record.get("enqueued_at", now())), 3)
+    if kind == "screen_ended":
+        data["screen_seconds"] = round(max(0, data["at"] - record["acquired_at"]), 3)
     with contextlib.suppress(OSError):
         with open(EVENTS, "a") as log:
             log.write(json.dumps(data) + "\n")
+
+
+def drop_holder(res, record):
+    # Explicit release and natural expiry can race. Only the process that
+    # removed the published record accounts for the screen interval.
+    try:
+        os.remove(os.path.join(rdir(res), "holder.json"))
+    except FileNotFoundError:
+        return False
+    if res == "screen" and record.get("acquired_at") is not None:
+        event("screen_ended", record.get("resources", [res]), record)
+    return True
 
 
 def stats():
@@ -454,6 +504,8 @@ def stats():
                 entry = summary.setdefault(key, dict(wait_seconds=0))
                 kind = row["event"]
                 entry[kind] = entry.get(kind, 0) + 1
+                if kind == "screen_ended":
+                    entry["screen_seconds"] = round(entry.get("screen_seconds", 0) + row["screen_seconds"], 3)
                 entry["wait_seconds"] = round(entry["wait_seconds"] + row.get("wait_seconds", 0), 3)
     print(json.dumps(summary, indent=2))
     return 0
@@ -726,9 +778,9 @@ def release(res, session_id):
         h = holder(res)
         if not h or h.get("session_id") != session_id:
             return None
-        remove(os.path.join(d, "holder.json"))
-        with contextlib.suppress(OSError):
-            os.kill(int(h["holder_pid"]), signal.SIGTERM)
+        if drop_holder(res, h):
+            with contextlib.suppress(OSError):
+                os.kill(int(h["holder_pid"]), signal.SIGTERM)
         deadline = now() + 3
         while not lock_is_free(res) and now() < deadline:
             time.sleep(0.05)
@@ -769,9 +821,10 @@ def hold(res, claude_pid):
     finally:
         h = read_json(os.path.join(d, "holder.json"))
         if h and h.get("holder_pid") == me:
-            remove(os.path.join(d, "holder.json"))
+            drop_holder(res, h)
         write_json(os.path.join(d, "free_since"), now())
         fcntl.flock(f, fcntl.LOCK_UN)
+    wake_waiters()
     # Natural expiry / agent death can promote a group or a disjoint
     # capacity waiter. Explicit release already runs inside the scheduler.
     with scheduler():
@@ -840,6 +893,11 @@ def request_leases(cmd, names, opts, config):
         die("--purpose is required so other sessions can see why you hold %s" % " ".join(names))
     ident = identity(opts)
     minutes = min(minutes_for(opts, config[n]) for n in names)
+    with waiter_events(cmd == "wait") as events:
+        return run_request(cmd, names, opts, config, ident, minutes, events)
+
+
+def run_request(cmd, names, opts, config, ident, minutes, events):
     expected = None
     while True:
         if not pid_alive(owner_pid(ident)):
@@ -850,6 +908,8 @@ def request_leases(cmd, names, opts, config):
             print("%s %s until %s. Release with `agent-lease release %s` when done."
                   % ("ACQUIRED" if state == "acquired" or cmd == "wait" else "ALREADY HELD",
                      label, hhmm(info["expires_at"]), label), flush=True)
+            if "screen" in selected:
+                print(SCREEN_GUIDANCE, flush=True)
             if (expected and state == "acquired" and opts.get("resume")
                     and ident["agent"] == "codex"):
                 # Give foreground consumers a chance to release. Never wake for
@@ -866,6 +926,12 @@ def request_leases(cmd, names, opts, config):
             report_queued("--pool " + opts["pool"] if "pool" in opts else label, info)
             return EXIT_QUEUED
         expected = info["ticket"]
+        if events is not None:
+            try:
+                events.control(None, 1, TICK)
+                continue
+            except OSError:
+                events = None
         time.sleep(TICK)
 
 
@@ -902,6 +968,8 @@ def release_all(names, sid, quiet=False):
                     for e in queue(name):
                         if e.get("ticket") in tickets and e["session_id"] == sid:
                             remove(e["_file"])
+    if changed:
+        wake_waiters()
     if not changed and not quiet:
         print("You do not hold %s." % " ".join(names))
     return 0 if changed else 1
@@ -914,6 +982,8 @@ def notify_codex_waiter(res, ident):
         "Continue the work that was waiting for this lease. Before using it, "
         "check `agent-lease status` to confirm it is still yours; release it when done."
     )
+    if "screen" in res.split():
+        message += " " + SCREEN_GUIDANCE
     try:
         result = subprocess.run(
             ["codex", "queue", "--thread", ident["session_id"], "--message", message, "--resume"],

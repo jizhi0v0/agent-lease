@@ -1,4 +1,5 @@
 import json
+import select
 import tempfile
 import unittest
 from pathlib import Path
@@ -155,6 +156,65 @@ class VMTest(unittest.TestCase):
         path.write_text(json.dumps(config))
         self.acquire(self.a, A)
         self.assertIn('screen', str(self.tool(self.a, 'show_vm')))
+
+    @unittest.skipUnless(hasattr(select, 'kqueue'), 'requires vnode notifications')
+    def test_screen_handoff_before_tick_and_separate_accounting(self):
+        self.env['AGENT_LEASE_TICK_SECONDS'] = '10'
+        msg = self.acquire(self.a, 'app', 'screen')
+        self.assertIn('agent-lease release screen`', msg)
+        waiter = self.b.start('wait', 'screen', '--purpose', 'test')
+        self.assertTrue(wait_until(lambda: self.status()['screen']['queue']))
+        self.assertEqual(self.a.run('release', 'screen').returncode, 0)
+        out, err = waiter.communicate(timeout=3)
+        self.assertEqual(waiter.returncode, 0, err)
+        self.assertIn('ACQUIRED screen', out)
+        self.assertEqual(self.status()['app']['holder']['session_id'], 'a')
+        group = json.loads(self.a.run('stats').stdout)['app+screen']
+        self.assertEqual(group['screen_ended'], 1)
+        self.assertGreater(group['screen_seconds'], 0)
+        self.assertNotIn('released', group)
+        self.a.run('release', 'app')
+        final = json.loads(self.a.run('stats').stdout)['app+screen']
+        self.assertEqual(final, dict(group, released=1))
+
+    @unittest.skipUnless(hasattr(select, 'kqueue'), 'requires vnode notifications')
+    def test_wake_on_cancel_and_owner_death(self):
+        self.acquire(self.a, 'screen')
+        self.env['AGENT_LEASE_TICK_SECONDS'] = '10'
+        for session in (self.b, self.c):
+            waiter = session.start('wait', 'screen', '--purpose', 'test')
+            self.assertTrue(wait_until(lambda: self.status()['screen']['queue']))
+            if session is self.b:
+                session.run('release', 'screen')
+                self.assertIn('cancelled', waiter.communicate(timeout=3)[1])
+                self.assertEqual(waiter.returncode, 1)
+            else:
+                self.a.die()
+                self.assertIn('ACQUIRED screen', waiter.communicate(timeout=3)[0])
+        self.assertEqual(json.loads(self.c.run('stats').stdout)['screen']['screen_ended'], 1)
+
+    def test_release_does_not_interrupt_expiry_accounting(self):
+        import os
+        import runpy
+        from unittest.mock import patch
+        from tests.test_lease import BIN
+        with patch.dict(os.environ, self.env):
+            lease = runpy.run_path(BIN)
+        record = dict(session_id='a', holder_pid=self.a.pid, acquired_at=1)
+        # The holder unlinked its record after release read it, and is
+        # still writing its screen_ended event before unlocking.
+        with patch.dict(lease['release'].__globals__, holder=lambda _: record), \
+                patch.object(os, 'kill') as signal:
+            self.assertEqual(lease['release']('screen', 'a'), [])
+            signal.assert_not_called()
+
+    def test_screen_timer_stops_at_expiry(self):
+        self.acquire(self.a, 'screen', '--minutes', '0.005')
+        self.assertTrue(wait_until(lambda: json.loads(self.a.run('stats').stdout)['screen'].get('screen_ended')))
+        self.assertIsNone(self.status()['screen']['holder'])
+        stats = json.loads(self.a.run('stats').stdout)['screen']
+        self.assertEqual(stats['screen_ended'], 1)
+        self.assertGreaterEqual(stats['screen_seconds'], .3)
 
     def test_stats_group_units(self):
         self.acquire(self.a, 'app', 'screen')

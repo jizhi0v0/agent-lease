@@ -77,6 +77,13 @@ tools. Avoid host focus changes during guest-only work. Hooks cover global
 and VM-specific VMPal MCP calls in clients that expose those calls to hooks.
 Other clients and direct shell automation must follow the protocol manually.
 
+Finish the last host UI check, then run `agent-lease release screen`
+immediately, even when you acquired a group. Keep the app or guest for
+background verification and release those resources separately. The agent
+signals this boundary explicitly because pauses between UI calls can be
+part of one interaction. If you need the full group again, release any
+overlapping leases before reacquiring it.
+
 For a queued request repeat the same targets with `wait`. A group takes
 all resources together with the shortest applicable TTL. Pending groups
 keep their FIFO place on each target. Unrelated work can proceed. Avoid
@@ -92,7 +99,12 @@ scheduler observes it blocked again.
 
 Local `events.jsonl` records timestamps, event types, resource classes,
 random request IDs and acquisition wait times. `stats` aggregates it since
-installation. VM IDs, purposes, session IDs and paths stay out of this log.
+installation. For each group, `screen_ended` counts completed screen holds
+and `screen_seconds` totals their duration up to screen release, expiry or
+owner exit. These measure lease occupancy, not mouse or keyboard activity.
+Group `released` still counts the final explicit release. Older logs and
+abruptly killed holders without an end event contribute no duration.
+VM IDs, purposes, session IDs and paths stay out of this log.
 
 ## Upgrading from claude-lease
 
@@ -258,8 +270,11 @@ it is removed from the queue, and has to `acquire` again, which puts it at the
 end.
 Waiters whose owning agent process is gone are dropped. `status` and the hooks
 show the effective queue. The CLI removes expired groups together and prunes dead processes on the next
-`acquire`, `release` or check of any running `wait` (a running `wait` checks
-about once a second).
+`acquire`, `release` or check of any running `wait` (about once a second by default).
+On macOS, waiters also use kqueue to recheck immediately on release,
+cancellation, or natural holder exit, including changes on other resources
+that may free VM capacity. The regular timer remains a fallback for missed
+events, older clients and platforms without kqueue.
 
 A lease, and a place in the queue, belong to a session: the session ID
 (`$CLAUDE_CODE_SESSION_ID` or `$CODEX_THREAD_ID`; the hook uses the `session_id`
