@@ -32,8 +32,16 @@ silently replaces the build another session is verifying. With it:
 
 ## Guest and host concurrency
 
-Use `screen` for the physical desktop and `duo-app` for the installed host
-app. Release both before guest-only work. Different VMs can run concurrently
+Use `screen` for foreground desktop interaction. The example resource
+`duo-updater` covers only the installed DuoUpdater app, process and settings.
+Request both together for foreground DuoUpdater tests. If upgrading from
+`duo-app`, rename the key in resources.json while the lease and queue are idle.
+
+DuoTerminal MCP calls on existing sessions can run alongside desktop tests
+without either lease. Coordinate commands on the same terminal session.
+Use `screen` if opening or approving a connection will take foreground focus.
+
+Release host leases before guest-only work. Different VMs can run concurrently
 with each other and with the host. Use the UUID from `vmpal_list_vms`.
 VM display names and paths are rejected because they can change or collide.
 
@@ -56,8 +64,8 @@ allow any number of concurrent guest leases.
 ```
 
 ```bash
-agent-lease acquire screen duo-app --purpose 'host acceptance'
-agent-lease release screen duo-app
+agent-lease acquire screen duo-updater --purpose 'host acceptance'
+agent-lease release screen duo-updater
 agent-lease acquire --pool test --purpose 'guest acceptance'
 # Use the UUID printed by ACQUIRED. Release the selected VM when done.
 agent-lease release vm:aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa
@@ -168,8 +176,8 @@ Cloud sessions on another host do not share this host's resources or leases.
 ```json
 {
   "resources": {
-    "duo-app": {
-      "description": "/Applications/DuoUpdater.app: deploy + verify",
+    "duo-updater": {
+      "description": "/Applications/DuoUpdater.app, its running process and its settings: deploy + verify",
       "ttl_minutes": 20,
       "present_if_exists": "/Applications/DuoUpdater.app",
       "match": [
@@ -229,11 +237,11 @@ is the deploy *and* the verification after it, not the compile before it.
 ## Use (what the agent does)
 
 ```bash
-agent-lease acquire duo-app --purpose 'verify #1312 tooltip'
+agent-lease acquire duo-updater --purpose 'verify #1312 tooltip'
 # exit 0: ACQUIRED   exit 3: QUEUED -> then, as a background task:
-agent-lease wait duo-app --purpose 'verify #1312 tooltip'
-agent-lease renew duo-app --minutes 30
-agent-lease release duo-app
+agent-lease wait duo-updater --purpose 'verify #1312 tooltip'
+agent-lease renew duo-updater --minutes 30
+agent-lease release duo-updater
 agent-lease status [resource...] [--json]
 agent-lease <command> --help     # the same usage text as agent-lease --help
 ```

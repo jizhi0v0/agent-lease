@@ -1,6 +1,6 @@
 {
   "resources": {
-    "duo-app": {
+    "duo-updater": {
       "description": "/Applications/DuoUpdater.app, its running process and its settings: deploy + verify",
       "ttl_minutes": 20,
       "present_if_exists": "/Applications/DuoUpdater.app",
