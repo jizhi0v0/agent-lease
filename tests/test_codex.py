@@ -342,11 +342,12 @@ class CodexLeaseTest(unittest.TestCase):
         parent = "00000000-0000-0000-0000-000000000001"
         child = "00000000-0000-0000-0000-000000000002"
         agent = CodexSession(self, parent, parent=parent)
-        for owner, sibling in ((parent, child), (child, parent)):
+        for owner, sibling, suffix in ((parent, child, ""), (child, parent, ""),
+                                       (parent, child, "_" + child), (child, parent, "_" + parent)):
             self.assertEqual(agent.run("acquire", "app", "--purpose", "guard", thread=owner).returncode, 0)
             payload = {"session_id": parent, "tool_name": "Bash", "tool_input": {"command": "make install"}}
             for thread in (sibling, owner):
-                payload["transcript_path"] = f"/tmp/rollout-2026-12-31T11-22-33-{thread}.jsonl"
+                payload["transcript_path"] = f"/tmp/rollout-2026-12-31T11-22-33-{thread}{suffix}.jsonl"
                 guard = agent.run("hook", "pretooluse", stdin=json.dumps(payload), thread="")
                 agent.run("hook", "sessionend", stdin=json.dumps(payload), thread="")
                 if thread == sibling:

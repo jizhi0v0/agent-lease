@@ -106,6 +106,20 @@ class TestGuard(unittest.TestCase):
             self.assertIsNone(self.run_guard(thread))
             self.assertEqual(self.run_guard("own"), "deny")
 
+    def test_rollout_suffix_is_not_a_thread(self):
+        owner = "00000000-0000-0000-0000-000000000001"
+        suffix = "00000000-0000-0000-0000-000000000002"
+        path = f"/tmp/rollout-2026-12-31T10-00-00-{owner}_{suffix}.jsonl"
+        self.event.update(transcript_path=path, session_id=owner)
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(self.run_guard(owner), "deny")
+            self.assertIsNone(self.run_guard("child"))
+            del self.event["agent_id"]
+            self.assertIsNone(self.run_guard(owner))
+            self.assertEqual(self.run_guard(suffix), "deny")
+            self.event["transcript_path"] = path.replace(suffix, "invalid")
+            self.assertEqual(self.run_guard(owner), "deny")
+
     def test_template_and_member_access(self):
         history = call("let app = await cua.getApp('Calculator')")
         for code in ("result. app.name", "obj. cua.getApp('Calculator')",

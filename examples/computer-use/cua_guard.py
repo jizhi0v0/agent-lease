@@ -52,11 +52,16 @@ def needs_reset(tail, now):
     return blocked
 
 
+# A resumed rollout may append a second UUID. Only the first identifies the thread.
+UUID_PATTERN = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
+ROLLOUT = re.compile(
+    r"rollout-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-"
+    rf"({UUID_PATTERN})(?:_{UUID_PATTERN})?\.jsonl"
+)
+
+
 # Native app handles persist across calls in the Computer Use REPL. Keep tab
 # bindings independent, including methods such as getScreenshot shared by both.
-ROLLOUT = re.compile(r"rollout-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-([\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12})\.jsonl")
-
-
 def binding_history(tail):
     # Current Codex records a completed MCP item with the source and status.
     # Use the matching ID to ignore its text replica, regardless of row order.

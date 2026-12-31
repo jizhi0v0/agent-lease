@@ -234,6 +234,14 @@ def record_owner(record):
     return record.get("agent", "claude"), record.get("session_id")
 
 
+# A resumed rollout may append a second UUID. Only the first identifies the thread.
+UUID_PATTERN = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
+ROLLOUT = re.compile(
+    r"rollout-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-"
+    rf"({UUID_PATTERN})(?:_{UUID_PATTERN})?\.jsonl"
+)
+
+
 def hook_owner(data):
     """A Codex subagent shares its parent's session ID, but has its own thread."""
     claude = os.environ.get("CLAUDE_CODE_SESSION_ID")
@@ -254,10 +262,7 @@ def hook_owner(data):
     # the standard rollout filename. A shared session_id cannot prove ownership.
     path = data.get("transcript_path")
     if isinstance(path, str):
-        match = re.fullmatch(
-            r"rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-"
-            r"([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\.jsonl",
-            os.path.basename(path))
+        match = ROLLOUT.fullmatch(os.path.basename(path))
         if match:
             return "codex", match.group(1)
     return None

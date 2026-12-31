@@ -292,7 +292,9 @@ Claude Code and Codex remain independent. Claude Code uses its session ID
 (`CLAUDE_CODE_SESSION_ID`). Codex uses `CODEX_THREAD_ID` for ownership and
 resume notifications. Codex hooks use the subagent's `agent_id` or the
 thread environment. Without either, they recover the thread UUID from the
-standard rollout filename without reading the transcript. When a Codex hook
+standard rollout filename without reading the transcript. In a filename
+ending in `-<thread UUID>_<suffix UUID>.jsonl`, only the first UUID identifies
+the thread. When a Codex hook
 has only a shared session ID, matched tool calls are denied and `SessionEnd`
 leaves leases and queue entries untouched. Legacy Claude hooks without
 client environment variables can use the session ID when a Claude ancestor
