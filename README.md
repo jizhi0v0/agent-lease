@@ -148,6 +148,9 @@ from code mode) reaches `PreToolUse` as `Bash` with `tool_input.command`, so the
 existing Bash resource rules also cover Codex. See the
 [Codex hook reference](https://learn.chatgpt.com/docs/hooks).
 
+The optional [Computer Use hook for macOS](examples/computer-use/) checks
+native app calls while allowing browser tabs to run in parallel.
+
 Both clients use the same `~/.agent-lease` directory (or the same
 `AGENT_LEASE_HOME` override). Do not give Codex a separate state directory:
 it would no longer contend with Claude for the same resources.
