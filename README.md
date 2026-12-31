@@ -258,7 +258,7 @@ agent-lease <command> --help     # the same usage text as agent-lease --help
 can `SendMessage` the holder. When it is left out, it is read from Claude Code's
 own session file `~/.claude/sessions/$CLAUDE_PID.json`; that file is not a
 documented interface, so this is only a fallback and an unreadable file just
-leaves the name empty. Codex defaults to `Codex <session-id-prefix>`; use
+leaves the name empty. Codex defaults to `Codex <thread-id-prefix>`; use
 `--name` to give a more useful label. No Claude environment variables need to
 be fabricated for Codex.
 
@@ -276,19 +276,27 @@ cancellation, or natural holder exit, including changes on other resources
 that may free VM capacity. The regular timer remains a fallback for missed
 events, older clients and platforms without kqueue.
 
-A lease, and a place in the queue, belong to a session: the session ID
-(`$CLAUDE_CODE_SESSION_ID` or `$CODEX_THREAD_ID`; the hook uses the `session_id`
-of its input) says whose it is, and the lease ends when the owning process
-exits. A subagent uses its parent's session ID, so
-it shares its parent's leases and place in the queue, and its default `--name`
-is the parent's. Each call records where the session is now: a queue entry
-shows the folder and branch of the session's latest `acquire` or `wait`.
-Codex hook registration records the parent session id under
-`codex-sessions/`, keeping subagent CLI calls consistent with their hook
-identity. When available, `CODEX_SESSION_ID` identifies the parent even before
-the first hook. Codex desktop threads may share a long-lived Codex process:
-`SessionEnd` and the lease deadline release each thread's lease even while
-that process remains alive. Old Claude lease and queue records remain valid.
+Lease and queue ownership includes the client type, so identical IDs in
+Claude Code and Codex remain independent. Claude Code uses its session ID
+(`CLAUDE_CODE_SESSION_ID`). Codex uses `CODEX_THREAD_ID` for ownership and
+resume notifications. Codex hooks use the subagent's `agent_id` or the
+thread environment. Without either, they recover the thread UUID from the
+standard rollout filename without reading the transcript. When a Codex hook
+has only a shared session ID, matched tool calls are denied and `SessionEnd`
+leaves leases and queue entries untouched. Legacy Claude hooks without
+client environment variables can use the session ID when a Claude ancestor
+is identified. If the client cannot be identified, neither `session_id` nor
+`agent_id` alone authorizes a tool call or releases a lease.
+
+Each Codex subagent must acquire its own lease, even when its parent or a
+sibling already holds one. Release a resource before delegating work that
+needs it. Old `codex-sessions/` mappings are ignored.
+
+Queue entries show the folder and branch of the latest `acquire` or `wait`.
+A lease ends when its owning process exits. Codex desktop threads may share
+a long-lived process, so `SessionEnd` releases only the ending thread's
+leases and queue entries. Lease deadlines still apply if no end hook runs.
+Old Claude lease and queue records remain valid.
 
 ## Guarantees and limits
 

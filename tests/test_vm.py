@@ -205,7 +205,7 @@ class VMTest(unittest.TestCase):
         # still writing its screen_ended event before unlocking.
         with patch.dict(lease['release'].__globals__, holder=lambda _: record), \
                 patch.object(os, 'kill') as signal:
-            self.assertEqual(lease['release']('screen', 'a'), [])
+            self.assertEqual(lease['release']('screen', ('claude', 'a')), [])
             signal.assert_not_called()
 
     def test_screen_timer_stops_at_expiry(self):
@@ -311,7 +311,7 @@ class VMTest(unittest.TestCase):
         self.acquire(self.c, 'screen', code=3)
         time.sleep(.65)
         queue = self.root / 'state/screen/queue'
-        next(queue.glob('*-b.json')).unlink()
+        next(p for p in queue.glob('*.json') if json.loads(p.read_text())['session_id'] == 'b').unlink()
         self.acquire(self.a, 'screen', code=3)
         self.acquire(self.c, 'screen')
 

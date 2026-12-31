@@ -38,8 +38,12 @@ class CodexSession:
     def pid(self):
         return self.proc.pid
 
-    def run(self, *args, stdin=None):
+    def run(self, *args, stdin=None, thread=None):
         command = shlex.join([sys.executable, BIN, *args])
+        if thread == "":
+            command = "env -u CODEX_THREAD_ID -u CODEX_SESSION_ID " + command
+        elif thread:
+            command = "CODEX_THREAD_ID=" + shlex.quote(thread) + " " + command
         if stdin is not None:
             command = "printf %s " + shlex.quote(stdin) + " | " + command
         marker = b"__LEASE_TEST_EXIT__:"
@@ -141,6 +145,62 @@ class CodexLeaseTest(unittest.TestCase):
         self.assertIsNone(self.holder())
         self.assertEqual(self.acquire(claude).returncode, 0)
 
+    def test_same_id_clients_wait_for_handoff_and_cannot_renew_each_other(self):
+        claude, codex = Session(self, "shared"), CodexSession(self, "shared")
+        self.assertEqual(self.acquire(claude).returncode, 0)
+        self.assertEqual(self.acquire(codex).returncode, 3)
+        self.assertEqual(codex.run("renew", "app", "--minutes", "60").returncode, 1)
+        self.assertEqual(codex.bash("make install")["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertEqual(claude.run("release", "app").returncode, 0)
+        self.assertEqual(codex.run("wait", "app").returncode, 0)
+        self.assertEqual(self.holder()["agent"], "codex")
+        self.assertEqual(claude.run("renew", "app").returncode, 1)
+        self.assertEqual(claude.run("release", "app").returncode, 1)
+        self.assertEqual(self.acquire(claude).returncode, 3)
+        codex.hook("sessionend")
+        self.assertEqual(claude.run("wait", "app").returncode, 0)
+        self.assertEqual(self.holder()["agent"], "claude")
+
+    def test_same_id_urgent_queues_survive_retry_and_scoped_cleanup(self):
+        holder = Session(self, "holder")
+        claude, codex = Session(self, "shared"), CodexSession(self, "shared")
+        self.assertEqual(self.acquire(holder).returncode, 0)
+        queue = Path(self.home, "state/app/queue")
+        urgent = ("acquire", "app", "--urgent", "--purpose", "urgent")
+        self.assertEqual(claude.run(*urgent).returncode, 3)
+        self.assertEqual(codex.run(*urgent).returncode, 3)
+        records = {json.loads(p.read_text())["agent"]: p for p in queue.glob("*.json")}
+        self.assertEqual(set(records), {"codex", "claude"})
+        # A pre-upgrade Claude entry retains its filename, timestamp and ticket.
+        legacy = queue / ("0" * 20 + "-shared.json")
+        records["claude"].rename(legacy)
+        entry = json.loads(legacy.read_text())
+        entry.pop("agent")
+        legacy.write_text(json.dumps(entry))
+        self.assertEqual(self.acquire(codex).returncode, 3)
+        self.assertEqual(json.loads(legacy.read_text()), entry)
+        self.assertEqual(self.acquire(claude).returncode, 3)
+        self.assertEqual(json.loads(legacy.read_text())["ticket"], entry["ticket"])
+        codex.hook("sessionend")
+        self.assertEqual(list(queue.glob("*.json")), [legacy])
+        self.assertEqual(holder.run("release", "app").returncode, 0)
+        self.assertEqual(claude.run("wait", "app").returncode, 0)
+        self.assertEqual(self.holder()["ticket"], entry["ticket"])
+
+    def test_same_id_pool_requests_only_select_owned_leases(self):
+        pool = ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"]
+        config = dict(CONFIG, vmpal=dict(capacity=2, pools={"test": pool}))
+        Path(self.home, "resources.json").write_text(json.dumps(config))
+        claude, codex = Session(self, "shared"), CodexSession(self, "shared")
+        for owner in (claude, codex):
+            self.assertEqual(owner.run("acquire", "--pool", "test", "--purpose", "pool").returncode, 0)
+        self.assertEqual(codex.run("renew", "--pool", "test").returncode, 0)
+        self.assertEqual(codex.run("release", "--pool", "test").returncode, 0)
+        state = json.loads(claude.run("status", "--json").stdout)
+        self.assertEqual(state["vm:" + pool[0]]["holder"]["agent"], "claude")
+        self.assertIsNone(state["vm:" + pool[1]]["holder"])
+        self.assertEqual(claude.run("release", "--pool", "test").returncode, 0)
+
     def test_codex_owner_exit_releases_and_dead_waiter_is_pruned(self):
         a, b = CodexSession(self, "codex-a"), CodexSession(self, "codex-b")
         self.assertEqual(self.acquire(a).returncode, 0)
@@ -151,17 +211,160 @@ class CodexLeaseTest(unittest.TestCase):
         c = CodexSession(self, "codex-c")
         self.assertEqual(self.acquire(c).returncode, 0)
 
-    def test_codex_subagent_cli_and_hook_share_parent_lease(self):
-        child = CodexSession(self, "codex-child")
-        child.hook("pretooluse", {"session_id": "codex-parent", "tool_name": "Bash",
-                                  "tool_input": {"command": "agent-lease acquire app --purpose test"}})
-        self.assertEqual(self.acquire(child).returncode, 0)
-        self.assertEqual(self.holder()["session_id"], "codex-parent")
-        self.assertIsNone(child.hook("pretooluse", {"session_id": "codex-parent", "tool_name": "Bash",
-                                                    "tool_input": {"command": "make install"}}))
-        self.assertEqual(child.run("release", "app").returncode, 0)
+    def test_same_process_parent_and_siblings_have_separate_leases_and_queue_entries(self):
+        agent = CodexSession(self, "child-a", parent="parent")
+        guard = json.dumps({"session_id": "parent", "tool_name": "Bash",
+                            "tool_input": {"command": "make install"}})
+        end = json.dumps({"session_id": "parent"})
+        self.assertEqual(self.acquire(agent).returncode, 0)
+        self.assertEqual(self.holder()["session_id"], "child-a")
+        self.assertFalse(agent.run("hook", "pretooluse", stdin=guard).stdout.strip())
+        for thread in ("parent", "child-b"):
+            result = agent.run("hook", "pretooluse", stdin=guard, thread=thread)
+            self.assertEqual(json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+            self.assertEqual(agent.run("renew", "app", thread=thread).returncode, 1)
+            self.assertEqual(agent.run("release", "app", thread=thread).returncode, 1)
+            self.assertEqual(agent.run("acquire", "app", "--purpose", "queued", thread=thread).returncode, 3)
+        queue = Path(self.home, "state/app/queue")
+        self.assertEqual([json.loads(p.read_text())["session_id"] for p in sorted(queue.glob("*.json"))],
+                         ["parent", "child-b"])
+        agent.run("hook", "sessionend", stdin=end, thread="child-b")
+        self.assertEqual(self.holder()["session_id"], "child-a")
+        self.assertEqual([json.loads(p.read_text())["session_id"] for p in queue.glob("*.json")], ["parent"])
+        agent.run("hook", "sessionend", stdin=end)
+        self.assertIsNone(self.holder())
+        self.assertEqual(agent.run("acquire", "app", "--purpose", "next", thread="parent").returncode, 0)
+        self.assertEqual(self.holder()["session_id"], "parent")
+        agent.run("hook", "sessionend", stdin=end, thread="child-b")
+        self.assertEqual(self.holder()["session_id"], "parent")
 
-    def test_missing_hook_sid_retains_registered_parent(self):
+    def test_codex_hook_agent_id_without_shell_environment(self):
+        child = CodexSession(self, "child", parent="parent")
+        self.assertEqual(self.acquire(child).returncode, 0)
+        payload = {"session_id": "parent", "agent_id": "child", "tool_name": "Bash",
+                   "tool_input": {"command": "make install"}}
+        allowed = child.run("hook", "pretooluse", stdin=json.dumps(payload), thread="")
+        self.assertFalse(allowed.stdout.strip())
+        sibling = dict(payload, agent_id="sibling")
+        denied = child.run("hook", "pretooluse", stdin=json.dumps(sibling), thread="")
+        self.assertEqual(json.loads(denied.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+        child.run("hook", "sessionend", stdin=json.dumps(sibling), thread="")
+        self.assertEqual(self.holder()["session_id"], "child")
+        child.run("hook", "sessionend", stdin=json.dumps(payload), thread="")
+        self.assertIsNone(self.holder())
+
+    def test_codex_session_id_alone_cannot_authorize_or_release_parent(self):
+        parent = CodexSession(self, "parent")
+        self.assertEqual(self.acquire(parent).returncode, 0)
+        for path in (None, "/tmp/other-00000000-0000-0000-0000-000000000001.jsonl"):
+            payload = json.dumps({"session_id": "parent", "transcript_path": path,
+                                  "tool_name": "Bash", "tool_input": {"command": "make install"}})
+            denied = parent.run("hook", "pretooluse", stdin=payload, thread="")
+            self.assertEqual(json.loads(denied.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+            parent.run("hook", "sessionend", stdin=payload, thread="")
+            self.assertEqual(self.holder()["session_id"], "parent")
+
+    def test_unknown_hook_cannot_use_or_clean_up_same_id_clients(self):
+        ps = Path(self.directory, "ps")
+        env = dict(self.env, PATH=self.directory + os.pathsep + self.env["PATH"])
+
+        def hook(event, payload):
+            result = subprocess.run([sys.executable, BIN, "hook", event], env=env,
+                                    input=json.dumps(payload), capture_output=True, text=True, check=True)
+            return json.loads(result.stdout) if result.stdout.strip() else None
+
+        codex = CodexSession(self, "shared")
+        claude = Session(self, "shared")
+        queue = Path(self.home, "state/app/queue")
+        for owner, waiter in ((claude, codex), (codex, claude)):
+            self.assertEqual(self.acquire(owner).returncode, 0)
+            self.assertEqual(self.acquire(waiter).returncode, 3)
+            held = self.holder()
+            queued = next(queue.glob("*.json"))
+            before = queued.read_bytes()
+            for probe in ("exit 1", "echo '1 /bin/sh'"):
+                ps.write_text("#!/bin/sh\n" + probe + "\n")
+                ps.chmod(0o755)
+                for extra in ({}, {"agent_id": "child"}, {"agent_id": "shared"}):
+                    payload = dict(extra, session_id="shared")
+                    guard = hook("pretooluse", dict(payload, tool_name="Bash",
+                                                   tool_input={"command": "make install"}))
+                    self.assertEqual(guard["hookSpecificOutput"]["permissionDecision"], "deny")
+                    hook("sessionend", payload)
+                    self.assertEqual(self.holder(), held)
+                    self.assertEqual(queued.read_bytes(), before)
+            self.assertEqual(waiter.run("release", "app").returncode, 0)
+            self.assertEqual(owner.run("release", "app").returncode, 0)
+
+    def test_cli_finds_codex_owner_across_nested_claude_process(self):
+        for client in ("codex", "claude"):
+            Path(self.directory, client).symlink_to("/bin/sh")
+        command = shlex.join([sys.executable, BIN, "acquire", "app", "--purpose", "nested"])
+        nested = shlex.join([str(Path(self.directory, "claude")), "-c", command + "; exit $?"])
+        env = dict(self.env, CODEX_THREAD_ID="nested")
+        with subprocess.Popen([Path(self.directory, "codex")], env=env, text=True,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+            proc.stdin.write(nested + "; echo done\n")
+            proc.stdin.flush()
+            try:
+                self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+                self.assertIn("ACQUIRED", proc.stdout.readline())
+                self.assertEqual(self.holder()["owner_pid"], proc.pid)
+            finally:
+                proc.stdin.close()
+        self.assertTrue(wait_until(lambda: self.holder() is None))
+
+    def test_legacy_claude_hook_uses_nearest_ancestor_without_environment(self):
+        executable = Path(self.directory, "claude")
+        executable.symlink_to("/bin/sh")
+
+        def hook(event, **payload):
+            command = shlex.join([sys.executable, BIN, "hook", event])
+            result = subprocess.run([executable, "-c", command + "; exit $?"], env=self.env,
+                                    input=json.dumps(dict(payload, session_id="shared")),
+                                    capture_output=True, text=True, check=True)
+            return json.loads(result.stdout) if result.stdout.strip() else None
+
+        claude, codex = Session(self, "shared"), CodexSession(self, "shared")
+        self.assertEqual(self.acquire(claude).returncode, 0)
+        self.assertEqual(self.acquire(codex).returncode, 3)
+        self.assertIsNone(hook("pretooluse", agent_id="child", tool_name="Bash",
+                               tool_input={"command": "make install"}))
+        hook("sessionend")
+        self.assertIsNone(self.holder())
+        self.assertEqual(self.acquire(codex).returncode, 0)
+        self.assertEqual(self.acquire(claude).returncode, 3)
+        hook("sessionend", agent_id="child")
+        self.assertFalse(list(Path(self.home, "state/app/queue").glob("*.json")))
+        self.assertEqual(self.holder()["agent"], "codex")
+
+    def test_rollout_filename_identifies_main_and_child_without_hook_environment(self):
+        parent = "00000000-0000-0000-0000-000000000001"
+        child = "00000000-0000-0000-0000-000000000002"
+        agent = CodexSession(self, parent, parent=parent)
+        for owner, sibling in ((parent, child), (child, parent)):
+            self.assertEqual(agent.run("acquire", "app", "--purpose", "guard", thread=owner).returncode, 0)
+            payload = {"session_id": parent, "tool_name": "Bash", "tool_input": {"command": "make install"}}
+            for thread in (sibling, owner):
+                payload["transcript_path"] = f"/tmp/rollout-2026-12-31T11-22-33-{thread}.jsonl"
+                guard = agent.run("hook", "pretooluse", stdin=json.dumps(payload), thread="")
+                agent.run("hook", "sessionend", stdin=json.dumps(payload), thread="")
+                if thread == sibling:
+                    self.assertEqual(json.loads(guard.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+                    self.assertEqual(self.holder()["session_id"], owner)
+                else:
+                    self.assertFalse(guard.stdout.strip())
+                    self.assertIsNone(self.holder())
+
+    def test_claude_hook_agent_id_keeps_session_identity(self):
+        claude = Session(self, "claude")
+        self.assertEqual(self.acquire(claude).returncode, 0)
+        self.assertIsNone(claude.hook("pretooluse", {"agent_id": "subagent", "tool_name": "Bash",
+                                                    "tool_input": {"command": "make install"}}))
+        claude.hook("sessionend", {"agent_id": "subagent"})
+        self.assertIsNone(self.holder())
+
+    def test_missing_hook_sid_uses_thread(self):
         child = CodexSession(self, "child")
         child.hook("pretooluse", {"session_id": "parent", "tool_name": "Bash"})
         self.assertEqual(self.acquire(child).returncode, 0)
@@ -170,13 +373,6 @@ class CodexLeaseTest(unittest.TestCase):
         self.assertFalse(result.stdout.strip())
         child.run("hook", "sessionend", stdin="{}")
         self.assertIsNone(self.holder())
-
-    def test_codex_native_parent_session_before_first_hook(self):
-        child = CodexSession(self, "codex-child", parent="codex-parent")
-        child.run("hook", "pretooluse", stdin=json.dumps({"tool_name": "Bash"}))
-        self.assertEqual(self.acquire(child).returncode, 0)
-        self.assertEqual(self.holder()["session_id"], "codex-parent")
-        self.assertEqual(child.run("release", "app").returncode, 0)
 
     def test_queued_codex_wait_notifies_owner_once_after_acquiring(self):
         claude = Session(self, "claude-holder")
@@ -193,10 +389,10 @@ class CodexLeaseTest(unittest.TestCase):
             self.assertEqual(claude.run("release", "app").returncode, 0)
             result = waiting.result(timeout=5)
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertEqual(self.holder()["session_id"], "codex-parent")
+        self.assertEqual(self.holder()["session_id"], "codex-child")
         notices = [json.loads(line) for line in self.notify_log.read_text().splitlines()]
         self.assertEqual(len(notices), 1)
-        self.assertEqual(notices[0][:3], ["queue", "--thread", "codex-parent"])
+        self.assertEqual(notices[0][:3], ["queue", "--thread", "codex-child"])
         self.assertIn("ACQUIRED", notices[0][4])
         self.assertEqual(notices[0][-1], "--resume")
         self.assertEqual(child.run("wait", "app").returncode, 0)
@@ -232,7 +428,7 @@ class CodexLeaseTest(unittest.TestCase):
     def test_released_before_dispatch_suppresses_resume(self):
         owner = Session(self, "owner")
         b = CodexSession(self, "codex-a")
-        other = CodexSession(self, "same", parent="codex-a")
+        other = CodexSession(self, "codex-a")
         self.acquire(owner)
         with ThreadPoolExecutor(max_workers=1) as executor:
             future = executor.submit(b.run, "wait", "app", "--resume")

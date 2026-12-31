@@ -200,12 +200,8 @@ def registry_name(pid):
     return name if isinstance(name, str) else ""
 
 
-def codex_pid():
-    """Find the nearest Codex process, not the short-lived shell/hook runner.
-
-    Several desktop threads can share this process. SessionEnd and the lease
-    deadline still release a thread's lease independently of that process.
-    """
+def agent_ancestors():
+    """Yield known client processes from the nearest ancestor outwards."""
     pid = os.getppid()
     seen = set()
     while pid > 1 and pid not in seen:
@@ -215,42 +211,53 @@ def codex_pid():
                 ["ps", "-ww", "-p", str(pid), "-o", "ppid=", "-o", "comm="],
                 check=True, capture_output=True, text=True, timeout=2).stdout.strip()
             parent, command = row.split(None, 1)
-            if os.path.basename(command) in ("codex", "codex.exe"):
-                return pid
+            name = os.path.basename(command)
+            if name in ("codex", "codex.exe"):
+                yield "codex", pid
+            elif name in ("claude", "claude.exe"):
+                yield "claude", pid
             pid = int(parent)
         except (OSError, ValueError, subprocess.SubprocessError):
             break
-    return None
 
 
-def codex_record_path(thread):
-    # This is an environment/session identifier, never an arbitrary path.
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", thread):
-        raise ValueError("invalid CODEX_THREAD_ID")
-    return os.path.join(HOME, "codex-sessions", thread + ".json")
+def codex_pid():
+    """CLI ownership follows the nearest Codex process, even across nested clients."""
+    return next((pid for agent, pid in agent_ancestors() if agent == "codex"), None)
 
 
-def remember_codex_session(data):
-    """A subagent's hook uses the parent's session id. Keep CLI calls in sync.
+def record_owner(record):
+    # Leases and queue entries written before Codex support belong to Claude.
+    return record.get("agent", "claude"), record.get("session_id")
 
-    Register before the lease-command exemption too: the first command in an
-    already-running thread may be `agent-lease acquire` after hooks are added.
-    """
+
+def hook_owner(data):
+    """A Codex subagent shares its parent's session ID, but has its own thread."""
+    claude = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    if claude:
+        return "claude", data.get("session_id") or claude
     thread = os.environ.get("CODEX_THREAD_ID")
-    if not thread or os.environ.get("CLAUDE_CODE_SESSION_ID"):
-        return
-    pid = codex_pid()
-    if not pid:
-        return
-    path = codex_record_path(thread)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    previous = read_json(path) or {}
-    saved = previous.get("session_id") if previous.get("owner_pid") == pid else None
-    sid = data.get("session_id") or saved or os.environ.get("CODEX_SESSION_ID") or thread
-    data["session_id"] = sid
-    record = {"session_id": sid, "owner_pid": pid}
-    if previous != record:
-        write_json(path, record)
+    # Both clients can send agent_id and session_id. Legacy hooks without
+    # client environment variables need a known ancestor to interpret them.
+    if thread or os.environ.get("CODEX_SESSION_ID"):
+        client = "codex"
+    else:
+        client = next((agent for agent, _ in agent_ancestors()), None)
+    if client == "claude" and data.get("session_id"):
+        return "claude", data["session_id"]
+    if client == "codex" and (data.get("agent_id") or thread):
+        return "codex", data.get("agent_id") or thread
+    # SessionEnd may omit agent_id and the shell environment. Only inspect
+    # the standard rollout filename. A shared session_id cannot prove ownership.
+    path = data.get("transcript_path")
+    if isinstance(path, str):
+        match = re.fullmatch(
+            r"rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-"
+            r"([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\.jsonl",
+            os.path.basename(path))
+        if match:
+            return "codex", match.group(1)
+    return None
 
 
 def session_identity():
@@ -263,10 +270,7 @@ def session_identity():
         pid = codex_pid()
         if not pid:
             die("CODEX_THREAD_ID is set, but no owning Codex process was found")
-        record = read_json(codex_record_path(thread))
-        if record and record.get("owner_pid") == pid:
-            return record["session_id"], pid, "codex"
-        return os.environ.get("CODEX_SESSION_ID") or thread, pid, "codex"
+        return thread, pid, "codex"
     die("agent-lease must run inside a Claude Code or Codex session "
         "(CLAUDE_CODE_SESSION_ID/CLAUDE_PID or CODEX_THREAD_ID is required).")
 
@@ -355,10 +359,10 @@ def spawn_holder(res, claude_pid):
     return p.pid
 
 
-def touch(res, session_id):
+def touch(res, owner):
     """Every call from a queued session counts as it still waiting. Mutex held."""
     for e in queue(res):
-        if e.get("session_id") == session_id:
+        if record_owner(e) == owner:
             path = e.pop("_file")
             e["last_seen"] = now()
             write_json(path, e)
@@ -693,7 +697,7 @@ def update_grace():
 
 
 def attempt(names, opts, ident, minutes, expected, config):
-    sid = ident["session_id"]
+    owner = record_owner(ident)
     pool = opts.get("pool")
     request = sorted(names)
     with scheduler(), contextlib.ExitStack() as locks:
@@ -701,7 +705,7 @@ def attempt(names, opts, ident, minutes, expected, config):
         for name in request:
             locks.enter_context(mutex(name))
         holders = {name: holder(name) for name in names}
-        owned = [n for n, h in holders.items() if h and h["session_id"] == sid]
+        owned = [n for n, h in holders.items() if h and record_owner(h) == owner]
         if owned and (pool or len(owned) == len(names)):
             if expected and any(holders[n].get("ticket") != expected for n in owned):
                 die("wait superseded", 1)
@@ -712,10 +716,10 @@ def attempt(names, opts, ident, minutes, expected, config):
         urgent = bool(opts.get("urgent"))
         for name in names:
             held = holders[name] is not None or not lock_is_free(name)
-            touch(name, sid)
+            touch(name, owner)
             q = queues[name] = prune(name, held)
             for e in q:
-                if e["session_id"] == sid:
+                if record_owner(e) == owner:
                     if e.get("resources", [name]) != request or e.get("pool") != pool:
                         die("overlapping queue request, release it before changing targets")
                     mine[name] = e
@@ -755,7 +759,9 @@ def attempt(names, opts, ident, minutes, expected, config):
             for key in ("name", "purpose"):
                 if not entry[key] and old.get(key):
                     entry[key] = old[key]
-            path = os.path.join(rdir(name), "queue", "%020d-%s.json" % (stamp, sid))
+            # Urgent requests all use stamp zero. Keep distinct clients and
+            # tickets separate, preserving existing filenames on ordinary retries.
+            path = os.path.join(rdir(name), "queue", "%020d-%s-%s.json" % (stamp, owner[0], ticket))
             if old and not urgent:
                 path = old["_file"]
             write_json(path, entry)
@@ -765,18 +771,18 @@ def attempt(names, opts, ident, minutes, expected, config):
             event("queued", names, entry)
         blocked = next((n for n in names if n not in available), names[0])
         q = queue(blocked)
-        index = next(i for i, e in enumerate(q) if e["session_id"] == sid)
+        index = next(i for i, e in enumerate(q) if record_owner(e) == owner)
         return "queued", names, dict(position=index + 1, queue_length=len(q),
                                      holder=holders[blocked], ticket=ticket)
 
 
-def release(res, session_id):
+def release(res, owner):
     """Release the session's lease. Returns the queue as it stands right after
     (next in line first), or None if the session did not hold the lease."""
     d = rdir(res)
     with mutex(res):
         h = holder(res)
-        if not h or h.get("session_id") != session_id:
+        if not h or record_owner(h) != owner:
             return None
         if drop_holder(res, h):
             with contextlib.suppress(OSError):
@@ -917,7 +923,8 @@ def run_request(cmd, names, opts, config, ident, minutes, events):
                 time.sleep(1)
                 with scheduler():
                     current = [holder(n) for n in selected]
-                    valid = all(h and h.get("ticket") == expected and h["expires_at"] > now()
+                    valid = all(h and record_owner(h) == record_owner(ident)
+                                and h.get("ticket") == expected and h["expires_at"] > now()
                                 and pid_alive(owner_pid(h)) for h in current)
                 if valid:
                     notify_codex_waiter(label, ident)
@@ -935,12 +942,12 @@ def run_request(cmd, names, opts, config, ident, minutes, events):
         time.sleep(TICK)
 
 
-def release_all(names, sid, quiet=False):
+def release_all(names, owner, quiet=False):
     changed = False
     tickets = set()
     for name in names:
         h = holder(name)
-        nxt = release(name, sid)
+        nxt = release(name, owner)
         if nxt is not None:
             changed = True
             group = (h or {}).get("resources", [name])
@@ -951,7 +958,7 @@ def release_all(names, sid, quiet=False):
                 print("RELEASED %s.%s" % (name, (" Next in line: %s." % who(nxt[0])) if nxt else ""))
         with mutex(name):
             for e in queue(name):
-                if e.get("session_id") == sid:
+                if record_owner(e) == owner:
                     remove(e["_file"])
                     changed = True
                     if e.get("ticket") not in tickets:
@@ -966,7 +973,7 @@ def release_all(names, sid, quiet=False):
             if name not in names and os.path.isdir(os.path.join(STATE, name, "queue")):
                 with mutex(name):
                     for e in queue(name):
-                        if e.get("ticket") in tickets and e["session_id"] == sid:
+                        if e.get("ticket") in tickets and record_owner(e) == owner:
                             remove(e["_file"])
     if changed:
         wake_waiters()
@@ -996,13 +1003,12 @@ def notify_codex_waiter(res, ident):
         print("agent-lease: lease acquired, but could not notify Codex: " + str(error), file=sys.stderr)
 
 
-def cmd_renew(pos, opts, config):
+def cmd_renew(pos, opts, config, owner):
     res = need_resource(pos, config)
-    sid, _, _ = session_identity()
     minutes = minutes_for(opts, config[res])
     with mutex(res):
         h = holder(res)
-        if not h or h.get("session_id") != sid:
+        if not h or record_owner(h) != owner:
             print("You do not hold %s." % res)
             return 1
         wanted = now() + minutes * 60
@@ -1379,7 +1385,7 @@ def hook_pretooluse(data, config):
     if tool == "Bash" and is_lease_only(text):
         return None
     segments = simple_commands(text) if tool == "Bash" else None
-    sid = data.get("session_id") or os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CODEX_SESSION_ID") or os.environ.get("CODEX_THREAD_ID", "")
+    owner = hook_owner(data)
     reasons = []
     missing = []
     needed = vm_guard(tool, tin, config)
@@ -1391,12 +1397,16 @@ def hook_pretooluse(data, config):
             spec = dict(spec, match=[{"tool": ".*"}])
         if not present(spec) or not matches(spec, tool, text, segments):
             continue
+        if not owner:
+            reasons.append("[agent-lease] Cannot identify the lease owner for %s. "
+                           "Check the hook's thread or session metadata before retrying." % res)
+            continue
         h = holder(res)
-        if h and h.get("session_id") == sid:
+        if h and record_owner(h) == owner:
             continue
         missing.append(res)
         waiting, _ = live_queue(res, h is not None)
-        mine = next((i for i, e in enumerate(waiting) if e.get("session_id") == sid), None)
+        mine = next((i for i, e in enumerate(waiting) if record_owner(e) == owner), None)
         desc = (" (%s)" % spec["description"]) if spec.get("description") else ""
         acquire = "`agent-lease acquire %s --purpose '<why>'`" % res
         wait = "`agent-lease wait %s --purpose '<why>'` with run_in_background" % res
@@ -1440,12 +1450,10 @@ def hook_sessionstart(data, config):
 
 
 def hook_sessionend(data, config):
-    sid = data.get("session_id") or os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CODEX_SESSION_ID") or os.environ.get("CODEX_THREAD_ID", "")
-    if not sid:
+    owner = hook_owner(data)
+    if not owner:
         return None
-    release_all(list(config), sid, quiet=True)
-    if os.environ.get("CODEX_THREAD_ID") and not os.environ.get("CLAUDE_CODE_SESSION_ID"):
-        remove(codex_record_path(os.environ["CODEX_THREAD_ID"]))
+    release_all(list(config), owner, quiet=True)
     return None
 
 
@@ -1457,7 +1465,6 @@ def cmd_hook(pos):
     try:
         raw = sys.stdin.read()
         data = json.loads(raw) if raw.strip() else {}
-        remember_codex_session(data)
         with scheduler():
             config = load_config()
             add_vms(config)
@@ -1486,7 +1493,7 @@ USAGE = """usage:
 Use multiple resource names for an atomic acquisition, vm:<UUID> for a guest,
 or --pool NAME to choose an available guest. wait --resume opts into a Codex
 wake-up after blocking. Default wait only reports completion on stdout.
---name defaults to Claude's session registry name, or Codex's session id prefix.
+--name defaults to Claude's session registry name, or Codex's thread id prefix.
 Exit codes: 0 ok, 3 queued, 2 usage error, 1 failure."""
 
 
@@ -1522,19 +1529,20 @@ def main(argv):
             if cmd == "status" and not pos and "pool" not in opts:
                 return cmd_status([], opts, config)
             names = targets(pos, opts, config)
-            if "pool" in opts and cmd in ("release", "renew"):
-                sid = session_identity()[0]
+            if cmd == "status":
+                return cmd_status(names, opts, config)
+            sid, _, agent = session_identity()
+            owner = (agent, sid)
+            if "pool" in opts:
                 names = [n for n in names if any(
-                    rec.get("pool") == opts["pool"] and rec.get("session_id") == sid
+                    rec.get("pool") == opts["pool"] and record_owner(rec) == owner
                     for rec in [(holder(n) or {})] + queue(n))]
                 if not names:
                     die("no matching pool request; use the explicit VM resource", 1)
-            if cmd == "status":
-                return cmd_status(names, opts, config)
             if cmd == "release":
-                return release_all(names, session_identity()[0])
+                return release_all(names, owner)
             if cmd == "renew":
-                return max(cmd_renew([n], opts, config) for n in names)
+                return max(cmd_renew([n], opts, config, owner) for n in names)
     except ConfigError as e:
         die(str(e))
 
